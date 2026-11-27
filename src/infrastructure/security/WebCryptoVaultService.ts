@@ -26,6 +26,9 @@ export class WebCryptoVaultService implements ICryptoService {
 
   private getRandomValues(array: Uint8Array): Uint8Array {
     const cryptoInstance = typeof window !== 'undefined' ? window.crypto : globalThis.crypto;
+    if (!cryptoInstance || !cryptoInstance.getRandomValues) {
+      throw new Error('Web Crypto CSPRNG (crypto.getRandomValues) is not available.');
+    }
     return cryptoInstance.getRandomValues(array);
   }
 
@@ -37,7 +40,6 @@ export class WebCryptoVaultService implements ICryptoService {
     const encoder = new TextEncoder();
     const rawSecret = encoder.encode(secret);
 
-    // Import the secret password as key material
     const baseKey = await this.subtle.importKey(
       'raw',
       rawSecret,
@@ -46,7 +48,6 @@ export class WebCryptoVaultService implements ICryptoService {
       ['deriveKey']
     );
 
-    // Derive the AES-GCM 256-bit key
     return await this.subtle.deriveKey(
       {
         name: 'PBKDF2',
@@ -90,7 +91,7 @@ export class WebCryptoVaultService implements ICryptoService {
       encodedData
     );
 
-    const ciphertext = this.arrayBufferToBase64(encryptedBuffer);
+    const ciphertext = this.uint8ArrayToBase64(new Uint8Array(encryptedBuffer));
     const ivBase64 = this.uint8ArrayToBase64(iv);
     const saltBase64 = this.uint8ArrayToBase64(salt);
 
@@ -110,20 +111,27 @@ export class WebCryptoVaultService implements ICryptoService {
       throw new Error('User session secret is required for key derivation.');
     }
 
-    const ciphertextBuffer = this.base64ToArrayBuffer(encryptedKey.getCiphertext());
-    const iv = this.base64ToUint8Array(encryptedKey.getIv());
-    const salt = this.base64ToUint8Array(encryptedKey.getSalt());
-
-    const cryptoKey = await this.deriveEncryptionKey(userSessionSecret, salt);
-
     try {
+      const ciphertextBytes = this.base64ToUint8Array(encryptedKey.getCiphertext());
+      const iv = this.base64ToUint8Array(encryptedKey.getIv());
+      const salt = this.base64ToUint8Array(encryptedKey.getSalt());
+
+      if (iv.byteLength !== WebCryptoVaultService.IV_LENGTH_BYTES) {
+        throw new Error('Invalid AES-GCM IV byte length.');
+      }
+      if (salt.byteLength !== WebCryptoVaultService.SALT_LENGTH_BYTES) {
+        throw new Error('Invalid PBKDF2 salt byte length.');
+      }
+
+      const cryptoKey = await this.deriveEncryptionKey(userSessionSecret, salt);
+
       const decryptedBuffer = await this.subtle.decrypt(
         {
           name: 'AES-GCM',
           iv: iv as BufferSource,
         },
         cryptoKey,
-        ciphertextBuffer
+        ciphertextBytes as BufferSource
       );
 
       const decoder = new TextDecoder();
@@ -142,12 +150,7 @@ export class WebCryptoVaultService implements ICryptoService {
     return SensitiveDataRedactor.redactString(input);
   }
 
-  // --- Base64 Conversion Helpers (Safe for Binary Data & Universal) ---
-
-  private arrayBufferToBase64(buffer: ArrayBuffer): string {
-    const bytes = new Uint8Array(buffer);
-    return this.uint8ArrayToBase64(bytes);
-  }
+  // --- Base64 Conversion Helpers ---
 
   private uint8ArrayToBase64(bytes: Uint8Array): string {
     let binary = '';
@@ -156,16 +159,6 @@ export class WebCryptoVaultService implements ICryptoService {
       binary += String.fromCharCode(bytes[i]!);
     }
     return btoa(binary);
-  }
-
-  private base64ToArrayBuffer(base64: string): ArrayBuffer {
-    const binary = atob(base64);
-    const len = binary.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes.buffer;
   }
 
   private base64ToUint8Array(base64: string): Uint8Array {

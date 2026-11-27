@@ -3,6 +3,8 @@ import { IUserRepository } from '../../domain/interfaces/IUserRepository';
 import { User, SkillLevel } from '../../domain/entities/User';
 import { EmailAddress } from '../../domain/value-objects/EmailAddress';
 import { BandScore } from '../../domain/value-objects/BandScore';
+import { isSupabaseConfigured } from '../database/supabase/supabaseClient';
+import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 
 interface ProfileRow {
   id: string;
@@ -14,6 +16,7 @@ interface ProfileRow {
   streak_days: number | null;
   last_practice_date: string | null;
   total_practice_minutes: number | null;
+  role?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -21,45 +24,96 @@ interface ProfileRow {
 export class SupabaseUserRepository implements IUserRepository {
   constructor(private readonly client: SupabaseClient) {}
 
-  public async findById(id: string): Promise<User | null> {
-    const { data, error } = await this.client
-      .from('profiles')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle<ProfileRow>();
+  private isValidUUID(str: string): boolean {
+    if (!str || typeof str !== 'string') return false;
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      str.trim()
+    );
+  }
 
-    if (error || !data) return null;
-    return this.mapToDomain(data);
+  public async findById(id: string): Promise<User | null> {
+    if (!isSupabaseConfigured() || !this.isValidUUID(id)) {
+      return null;
+    }
+
+    try {
+      const { data, error } = await this.client
+        .from('profiles')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle<ProfileRow>();
+
+      if (error || !data) return null;
+      return this.mapToDomain(data);
+    } catch (err) {
+      console.warn(
+        'SupabaseUserRepository.findById failed:',
+        SensitiveDataRedactor.redactString((err as Error)?.message || '')
+      );
+      return null;
+    }
   }
 
   public async findByEmail(email: EmailAddress): Promise<User | null> {
-    const { data, error } = await this.client
-      .from('profiles')
-      .select('*')
-      .eq('email', email.getValue())
-      .maybeSingle<ProfileRow>();
+    if (!isSupabaseConfigured()) {
+      return null;
+    }
 
-    if (error || !data) return null;
-    return this.mapToDomain(data);
+    try {
+      const { data, error } = await this.client
+        .from('profiles')
+        .select('*')
+        .eq('email', email.getValue())
+        .maybeSingle<ProfileRow>();
+
+      if (error || !data) return null;
+      return this.mapToDomain(data);
+    } catch (err) {
+      console.warn(
+        'SupabaseUserRepository.findByEmail failed:',
+        SensitiveDataRedactor.redactString((err as Error)?.message || '')
+      );
+      return null;
+    }
   }
 
   public async save(user: User): Promise<void> {
-    const row = this.mapToRow(user);
-    const { error } = await this.client.from('profiles').insert(row);
-    if (error) {
-      throw new Error(`Failed to save user: ${error.message}`);
+    if (!isSupabaseConfigured() || !this.isValidUUID(user.id)) {
+      return;
+    }
+
+    try {
+      const row = this.mapToRow(user);
+      const { error } = await this.client.from('profiles').upsert(row, { onConflict: 'id' });
+      if (error) {
+        throw new Error(`Failed to save user: ${SensitiveDataRedactor.redactString(error.message)}`);
+      }
+    } catch (err) {
+      throw new Error(
+        `Failed to save user: ${SensitiveDataRedactor.redactString((err as Error)?.message || 'Unknown error')}`
+      );
     }
   }
 
   public async update(user: User): Promise<void> {
-    const row = this.mapToRow(user);
-    const { error } = await this.client
-      .from('profiles')
-      .update(row)
-      .eq('id', user.id);
+    if (!isSupabaseConfigured() || !this.isValidUUID(user.id)) {
+      return;
+    }
 
-    if (error) {
-      throw new Error(`Failed to update user: ${error.message}`);
+    try {
+      const row = this.mapToRow(user);
+      const { error } = await this.client
+        .from('profiles')
+        .update(row)
+        .eq('id', user.id);
+
+      if (error) {
+        throw new Error(`Failed to update user: ${SensitiveDataRedactor.redactString(error.message)}`);
+      }
+    } catch (err) {
+      throw new Error(
+        `Failed to update user: ${SensitiveDataRedactor.redactString((err as Error)?.message || 'Unknown error')}`
+      );
     }
   }
 
@@ -74,6 +128,7 @@ export class SupabaseUserRepository implements IUserRepository {
       streakDays: row.streak_days ?? 0,
       lastPracticeDate: row.last_practice_date,
       totalPracticeMinutes: row.total_practice_minutes ?? 0,
+      role: row.role === 'admin' ? 'admin' : 'user',
       createdAt: new Date(row.created_at),
       updatedAt: new Date(row.updated_at),
     });
@@ -90,6 +145,7 @@ export class SupabaseUserRepository implements IUserRepository {
       streak_days: user.streakDays,
       last_practice_date: user.lastPracticeDate,
       total_practice_minutes: user.totalPracticeMinutes,
+      role: user.role,
       created_at: user.createdAt.toISOString(),
       updated_at: user.updatedAt.toISOString(),
     };

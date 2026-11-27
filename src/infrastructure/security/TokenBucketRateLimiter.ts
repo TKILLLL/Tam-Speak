@@ -12,7 +12,7 @@ interface UserBucket {
   lastRefillTime: number;
   dailyTokensUsed: number;
   lastResetDay: string; // YYYY-MM-DD
-  recentClicks: number[]; // Timestamps of rapid click interactions
+  recentClicks: number[]; // Timestamps of accepted rapid click interactions
 }
 
 /**
@@ -21,6 +21,8 @@ interface UserBucket {
  * and rapid-fire microphone button spam.
  */
 export class TokenBucketRateLimiter {
+  private static readonly ANTI_SPAM_WINDOW_MS = 2_000;
+  private static readonly ANTI_SPAM_MAX_CLICKS = 10;
   private readonly buckets: Map<string, UserBucket> = new Map();
 
   constructor(
@@ -36,7 +38,8 @@ export class TokenBucketRateLimiter {
   }
 
   private getOrCreateBucket(userId: string): UserBucket {
-    let bucket = this.buckets.get(userId);
+    const normalizedId = UserStorageService.normalizeUserId(userId);
+    let bucket = this.buckets.get(normalizedId);
     const today = this.getTodayString();
 
     if (!bucket) {
@@ -47,55 +50,57 @@ export class TokenBucketRateLimiter {
         lastResetDay: today,
         recentClicks: [],
       };
-      this.buckets.set(userId, bucket);
+      this.buckets.set(normalizedId, bucket);
     } else if (bucket.lastResetDay !== today) {
       // New day: reset daily quota
       bucket.dailyTokensUsed = 0;
       bucket.lastResetDay = today;
     }
 
-    // Refill tokens based on elapsed time
+    // Refill tokens based on non-negative elapsed time (immune to backward clock jumps)
     const now = Date.now();
-    const elapsedSeconds = (now - bucket.lastRefillTime) / 1000;
+    const elapsedSeconds = Math.max(0, (now - bucket.lastRefillTime) / 1000);
     const tokensToAdd = elapsedSeconds * this.defaultOptions.refillRatePerSecond;
 
     bucket.tokens = Math.min(this.defaultOptions.capacity, bucket.tokens + tokensToAdd);
-    bucket.lastRefillTime = now;
+    bucket.lastRefillTime = Math.max(now, bucket.lastRefillTime);
 
     return bucket;
   }
 
   /**
    * Checks if user has exceeded rate limit. Consumes 1 request token if available.
+   * Rapid-click anti-spam applies to all users (including BYOK); shared pool bucket limits apply to non-BYOK users.
    * Throws RateLimitExceededError if rate limit is exceeded.
    */
   public checkAndConsumeRequest(userId: string): void {
-    // BYOK personal key check: users using their own API key are not throttled by shared pool limiter
+    const bucket = this.getOrCreateBucket(userId);
+
+    // 1. Detect rapid-fire click spam (> 10 clicks in 2 seconds) BEFORE BYOK bypass.
+    // Rejected clicks are NOT appended so spam attempts do not indefinitely extend the lockout window.
+    const now = Date.now();
+    bucket.recentClicks = bucket.recentClicks.filter(
+      (t) => now - t < TokenBucketRateLimiter.ANTI_SPAM_WINDOW_MS
+    );
+
+    if (bucket.recentClicks.length >= TokenBucketRateLimiter.ANTI_SPAM_MAX_CLICKS) {
+      throw new RateLimitExceededError('TamSpeak Anti-Spam', 3);
+    }
+
+    // 2. BYOK personal key check: users using their own API key are not throttled by shared pool token bucket
     const personal = UserStorageService.getUserPersonalApiKey(userId);
     if (personal && personal.trim().length > 0) {
+      bucket.recentClicks.push(now);
       return;
     }
 
-    const bucket = this.getOrCreateBucket(userId);
-
-    // 1. Detect rapid-fire click spam (e.g. > 10 clicks in 2 seconds)
-    const now = Date.now();
-    bucket.recentClicks = bucket.recentClicks.filter((t) => now - t < 2000);
-    bucket.recentClicks.push(now);
-
-    if (bucket.recentClicks.length > 10) {
-      throw new RateLimitExceededError(
-        'TamSpeak Anti-Spam',
-        3
-      );
-    }
-
-    // 2. Token Bucket check
+    // 3. Token Bucket check
     if (bucket.tokens < 1.0) {
       const waitSeconds = Math.ceil((1.0 - bucket.tokens) / this.defaultOptions.refillRatePerSecond);
       throw new RateLimitExceededError('AI Request Pipeline', waitSeconds);
     }
 
+    bucket.recentClicks.push(now);
     bucket.tokens -= 1.0;
   }
 
@@ -103,6 +108,10 @@ export class TokenBucketRateLimiter {
    * Tracks token expenditure against daily quota limit for Shared Key Pools.
    */
   public recordTokenUsage(userId: string, tokensConsumed: number): void {
+    if (typeof tokensConsumed !== 'number' || !Number.isFinite(tokensConsumed) || tokensConsumed < 0) {
+      throw new Error('tokensConsumed must be a non-negative finite number.');
+    }
+
     const bucket = this.getOrCreateBucket(userId);
     bucket.dailyTokensUsed += tokensConsumed;
 

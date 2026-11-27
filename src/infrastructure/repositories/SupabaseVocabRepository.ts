@@ -2,6 +2,9 @@ import { SupabaseClient } from '@supabase/supabase-js';
 import { IVocabRepository } from '../../domain/interfaces/IVocabRepository';
 import { VocabularyItem } from '../../domain/entities/VocabularyItem';
 import { IPAPhonetic } from '../../domain/value-objects/IPAPhonetic';
+import { isSupabaseConfigured } from '../database/supabase/supabaseClient';
+import { UserStorageService } from '../security/UserStorageService';
+import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 
 interface VocabularyRow {
   id: string;
@@ -21,35 +24,51 @@ interface VocabularyRow {
 }
 
 export class SupabaseVocabRepository implements IVocabRepository {
-  private static inMemoryVocab = new Map<string, VocabularyItem>();
+  private readonly inMemoryVocab = new Map<string, VocabularyItem>();
 
   constructor(private readonly client: SupabaseClient) {}
 
   public clearMemoryCache(): void {
-    SupabaseVocabRepository.inMemoryVocab.clear();
+    this.inMemoryVocab.clear();
   }
 
   private isValidUUID(str: string): boolean {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str);
+    if (!str || typeof str !== 'string') return false;
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      str.trim()
+    );
   }
 
-  public async findById(id: string): Promise<VocabularyItem | null> {
-    if (SupabaseVocabRepository.inMemoryVocab.has(id)) {
-      return SupabaseVocabRepository.inMemoryVocab.get(id) || null;
+  public async findById(id: string, userId?: string): Promise<VocabularyItem | null> {
+    if (this.inMemoryVocab.has(id)) {
+      const cached = this.inMemoryVocab.get(id) || null;
+      if (
+        cached &&
+        userId &&
+        UserStorageService.normalizeUserId(cached.userId) !== UserStorageService.normalizeUserId(userId)
+      ) {
+        return null;
+      }
+      return cached;
     }
 
-    if (!this.isValidUUID(id)) return null;
+    if (!isSupabaseConfigured() || !this.isValidUUID(id)) return null;
 
     try {
-      const { data, error } = await this.client
+      let query = this.client
         .from('vocabulary_bank')
         .select('*')
-        .eq('id', id)
-        .maybeSingle<VocabularyRow>();
+        .eq('id', id);
+
+      if (userId && this.isValidUUID(userId)) {
+        query = query.eq('user_id', userId);
+      }
+
+      const { data, error } = await query.maybeSingle<VocabularyRow>();
 
       if (error || !data) return null;
       const domain = this.mapToDomain(data);
-      SupabaseVocabRepository.inMemoryVocab.set(id, domain);
+      this.inMemoryVocab.set(domain.id, domain);
       return domain;
     } catch {
       return null;
@@ -57,14 +76,18 @@ export class SupabaseVocabRepository implements IVocabRepository {
   }
 
   public async findByWord(userId: string, word: string): Promise<VocabularyItem | null> {
+    const normalizedUser = UserStorageService.normalizeUserId(userId);
     const normalizedWord = word.trim().toLowerCase();
-    for (const item of SupabaseVocabRepository.inMemoryVocab.values()) {
-      if (item.userId === userId && item.word.toLowerCase() === normalizedWord) {
+    for (const item of this.inMemoryVocab.values()) {
+      if (
+        UserStorageService.normalizeUserId(item.userId) === normalizedUser &&
+        item.word.toLowerCase() === normalizedWord
+      ) {
         return item;
       }
     }
 
-    if (!this.isValidUUID(userId)) return null;
+    if (!isSupabaseConfigured() || !this.isValidUUID(userId)) return null;
 
     try {
       const { data, error } = await this.client
@@ -76,7 +99,7 @@ export class SupabaseVocabRepository implements IVocabRepository {
 
       if (error || !data) return null;
       const domain = this.mapToDomain(data);
-      SupabaseVocabRepository.inMemoryVocab.set(domain.id, domain);
+      this.inMemoryVocab.set(domain.id, domain);
       return domain;
     } catch {
       return null;
@@ -85,11 +108,16 @@ export class SupabaseVocabRepository implements IVocabRepository {
 
   public async findDueForReview(userId: string, limit = 20): Promise<VocabularyItem[]> {
     const today = new Date().toISOString().split('T')[0]!;
-    const inMemList = Array.from(SupabaseVocabRepository.inMemoryVocab.values()).filter(
-      (v) => v.userId === userId && v.nextReviewDate <= today
-    );
+    const normalizedUser = UserStorageService.normalizeUserId(userId);
+    const inMemList = Array.from(this.inMemoryVocab.values())
+      .filter(
+        (v) =>
+          UserStorageService.normalizeUserId(v.userId) === normalizedUser &&
+          v.nextReviewDate <= today
+      )
+      .sort((a, b) => a.nextReviewDate.localeCompare(b.nextReviewDate));
 
-    if (!this.isValidUUID(userId)) {
+    if (!isSupabaseConfigured() || !this.isValidUUID(userId)) {
       return inMemList.slice(0, limit);
     }
 
@@ -103,21 +131,41 @@ export class SupabaseVocabRepository implements IVocabRepository {
         .limit(limit)
         .returns<VocabularyRow[]>();
 
-      if (error || !data) return inMemList.slice(0, limit);
-      const dbList = data.map((row) => this.mapToDomain(row));
-      dbList.forEach((item) => SupabaseVocabRepository.inMemoryVocab.set(item.id, item));
-      return dbList;
+      if (error || !data) {
+        if (error) {
+          console.warn(
+            'Supabase vocabulary_bank due query failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
+        }
+        return inMemList.slice(0, limit);
+      }
+
+      const merged = new Map<string, VocabularyItem>();
+      for (const localItem of inMemList) {
+        merged.set(localItem.id, localItem);
+      }
+      for (const row of data) {
+        const item = this.mapToDomain(row);
+        this.inMemoryVocab.set(item.id, item);
+        merged.set(item.id, item);
+      }
+
+      return Array.from(merged.values())
+        .sort((a, b) => a.nextReviewDate.localeCompare(b.nextReviewDate))
+        .slice(0, limit);
     } catch {
       return inMemList.slice(0, limit);
     }
   }
 
   public async findAllByUserId(userId: string): Promise<VocabularyItem[]> {
-    const inMemList = Array.from(SupabaseVocabRepository.inMemoryVocab.values()).filter(
-      (v) => v.userId === userId
-    );
+    const normalizedUser = UserStorageService.normalizeUserId(userId);
+    const inMemList = Array.from(this.inMemoryVocab.values())
+      .filter((v) => UserStorageService.normalizeUserId(v.userId) === normalizedUser)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
-    if (!this.isValidUUID(userId)) {
+    if (!isSupabaseConfigured() || !this.isValidUUID(userId)) {
       return inMemList;
     }
 
@@ -129,37 +177,38 @@ export class SupabaseVocabRepository implements IVocabRepository {
         .order('created_at', { ascending: false })
         .returns<VocabularyRow[]>();
 
-      if (error || !data) return inMemList;
-      const dbList = data.map((row) => this.mapToDomain(row));
-      dbList.forEach((item) => SupabaseVocabRepository.inMemoryVocab.set(item.id, item));
-      return dbList;
+      if (error || !data) {
+        if (error) {
+          console.warn(
+            'Supabase vocabulary_bank list query failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
+        }
+        return inMemList;
+      }
+
+      const merged = new Map<string, VocabularyItem>();
+      for (const localItem of inMemList) {
+        merged.set(localItem.id, localItem);
+      }
+      for (const row of data) {
+        const item = this.mapToDomain(row);
+        this.inMemoryVocab.set(item.id, item);
+        merged.set(item.id, item);
+      }
+
+      return Array.from(merged.values()).sort(
+        (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
+      );
     } catch {
       return inMemList;
     }
   }
 
   public async save(item: VocabularyItem): Promise<void> {
-    SupabaseVocabRepository.inMemoryVocab.set(item.id, item);
+    this.inMemoryVocab.set(item.id, item);
 
-    if (!this.isValidUUID(item.id) || !this.isValidUUID(item.userId)) {
-      return;
-    }
-
-    try {
-      const row = this.mapToRow(item);
-      const { error } = await this.client.from('vocabulary_bank').insert(row);
-      if (error) {
-        console.warn('Supabase vocabulary_bank insert skipped/failed:', error.message);
-      }
-    } catch (err) {
-      console.warn('Supabase vocabulary_bank insert network error:', err);
-    }
-  }
-
-  public async update(item: VocabularyItem): Promise<void> {
-    SupabaseVocabRepository.inMemoryVocab.set(item.id, item);
-
-    if (!this.isValidUUID(item.id) || !this.isValidUUID(item.userId)) {
+    if (!isSupabaseConfigured() || !this.isValidUUID(item.id) || !this.isValidUUID(item.userId)) {
       return;
     }
 
@@ -167,11 +216,36 @@ export class SupabaseVocabRepository implements IVocabRepository {
       const row = this.mapToRow(item);
       const { error } = await this.client
         .from('vocabulary_bank')
-        .update(row)
-        .eq('id', item.id);
+        .upsert(row, { onConflict: 'user_id,word' });
+      if (error) {
+        console.warn(
+          'Supabase vocabulary_bank upsert failed:',
+          SensitiveDataRedactor.redactString(error.message)
+        );
+      }
+    } catch (err) {
+      console.warn('Supabase vocabulary_bank upsert network error:', err);
+    }
+  }
+
+  public async update(item: VocabularyItem): Promise<void> {
+    this.inMemoryVocab.set(item.id, item);
+
+    if (!isSupabaseConfigured() || !this.isValidUUID(item.id) || !this.isValidUUID(item.userId)) {
+      return;
+    }
+
+    try {
+      const row = this.mapToRow(item);
+      const { error } = await this.client
+        .from('vocabulary_bank')
+        .upsert(row, { onConflict: 'id' });
 
       if (error) {
-        console.warn('Supabase vocabulary_bank update failed:', error.message);
+        console.warn(
+          'Supabase vocabulary_bank update failed:',
+          SensitiveDataRedactor.redactString(error.message)
+        );
       }
     } catch (err) {
       console.warn('Supabase vocabulary_bank update network error:', err);
@@ -179,9 +253,9 @@ export class SupabaseVocabRepository implements IVocabRepository {
   }
 
   public async delete(id: string, userId: string): Promise<void> {
-    SupabaseVocabRepository.inMemoryVocab.delete(id);
+    this.inMemoryVocab.delete(id);
 
-    if (!this.isValidUUID(id) || !this.isValidUUID(userId)) {
+    if (!isSupabaseConfigured() || !this.isValidUUID(id) || !this.isValidUUID(userId)) {
       return;
     }
 
@@ -193,7 +267,10 @@ export class SupabaseVocabRepository implements IVocabRepository {
         .eq('user_id', userId);
 
       if (error) {
-        console.warn('Supabase vocabulary_bank delete failed:', error.message);
+        console.warn(
+          'Supabase vocabulary_bank delete failed:',
+          SensitiveDataRedactor.redactString(error.message)
+        );
       }
     } catch (err) {
       console.warn('Supabase vocabulary_bank delete network error:', err);

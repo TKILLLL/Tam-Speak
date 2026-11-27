@@ -7,6 +7,9 @@ export class SettingsStore {
   public static readonly MAX_SPEECH_RATE = 1.5;
 
   public static clampSpeechRate(rate: number): number {
+    if (typeof rate !== 'number' || !Number.isFinite(rate)) {
+      return this.DEFAULT_SPEECH_RATE;
+    }
     return Math.round(Math.min(this.MAX_SPEECH_RATE, Math.max(this.MIN_SPEECH_RATE, rate)) * 10) / 10;
   }
 

@@ -39,16 +39,19 @@ export type RawLexiconInput = z.infer<typeof rawLexiconEntrySchema>;
  * Enforces:
  * - 5MB maximum file size (DoS prevention)
  * - Prototype Pollution defense
- * - CSV Injection / DDE Formula Injection neutralization
- * - XSS sanitization
+ * - CSV Injection / DDE Formula Injection neutralization (for CSV export)
+ * - XSS sanitization (loop-stabilized tag/protocol neutralization without mangling benign text)
  */
 export class RawDataValidator {
   public static readonly MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB
 
   /**
-   * Asserts file size is within safety limits.
+   * Asserts file size is a valid non-negative finite byte length within safety limits.
    */
   public static validateFileSize(byteLength: number): void {
+    if (typeof byteLength !== 'number' || !Number.isFinite(byteLength) || byteLength < 0) {
+      throw new InvalidRawDataError('Invalid file size.');
+    }
     if (byteLength > RawDataValidator.MAX_FILE_SIZE_BYTES) {
       throw new InvalidRawDataError(
         `File size (${(byteLength / 1024 / 1024).toFixed(2)}MB) exceeds maximum allowed limit of 5MB.`
@@ -57,7 +60,7 @@ export class RawDataValidator {
   }
 
   /**
-   * Neutralizes CSV Formula Injection (DDE).
+   * Neutralizes CSV Formula Injection (DDE) when exporting cells to CSV/spreadsheets.
    * If cell text starts with '=', '+', '-', '@', '\t', or '\r', prepends single quote "'".
    */
   public static sanitizeCSVCell(cellValue: string): string {
@@ -71,16 +74,28 @@ export class RawDataValidator {
   }
 
   /**
-   * Sanitizes string against XSS attack vectors.
+   * Sanitizes string against XSS attack vectors using iterative loop stabilization
+   * so nested payloads (e.g. `<scr<script>ipt>`) cannot survive a single pass,
+   * while preserving benign text like `"reason=why"`.
    */
   public static sanitizeString(input: string): string {
     if (!input || typeof input !== 'string') return '';
 
-    return input
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-      .replace(/javascript:/gi, '')
-      .replace(/on\w+\s*=/gi, '')
-      .replace(/data:text\/html/gi, '');
+    // Strip ASCII control characters (except \t, \n, \r) that can obfuscate URI schemes
+    let sanitized = input.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+    let previous = '';
+
+    do {
+      previous = sanitized;
+      sanitized = sanitized
+        .replace(/<\s*script\b[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, '')
+        .replace(/<\s*\/?\s*(?:script|iframe|object|embed|svg|img|style|link|meta|base|form)\b[^>]*>/gi, '')
+        .replace(/(?:javascript|vbscript)\s*:/gi, '')
+        .replace(/data\s*:\s*text\/html/gi, '')
+        .replace(/\bon[a-z]{2,}\s*=/gi, '');
+    } while (sanitized !== previous);
+
+    return sanitized;
   }
 
   /**

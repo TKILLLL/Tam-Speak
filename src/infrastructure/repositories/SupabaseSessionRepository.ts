@@ -10,6 +10,8 @@ import {
 import { BandScore } from '../../domain/value-objects/BandScore';
 import { SpeechMetrics } from '../../domain/value-objects/SpeechMetrics';
 import { UserStorageService } from '../security/UserStorageService';
+import { isSupabaseConfigured } from '../database/supabase/supabaseClient';
+import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 
 interface PracticeSessionRow {
   id: string;
@@ -32,63 +34,94 @@ interface PracticeSessionRow {
 
 export class SupabaseSessionRepository implements ISessionRepository {
   private readonly inMemorySessions = new Map<string, PracticeSession>();
+  private readonly loadedUsers = new Set<string>();
 
-  constructor(private readonly client: SupabaseClient) {
-    this.loadFromLocalStorage();
-  }
+  constructor(private readonly client: SupabaseClient) {}
 
   public clearMemoryCache(): void {
     this.inMemorySessions.clear();
+    this.loadedUsers.clear();
   }
 
   public loadFromLocalStorage(userId?: string): void {
     if (typeof window === 'undefined') return;
+    const normalizedUser = UserStorageService.normalizeUserId(userId);
     try {
-      const rows = UserStorageService.getUserPracticeSessions(userId);
+      const rows = UserStorageService.getUserPracticeSessions(normalizedUser);
       if (Array.isArray(rows)) {
         for (const row of rows) {
-          const domainSession = this.mapToDomain(row);
-          this.inMemorySessions.set(domainSession.id, domainSession);
+          try {
+            const domainSession = this.mapToDomain(row);
+            this.inMemorySessions.set(domainSession.id, domainSession);
+          } catch (rowErr) {
+            console.warn('Skipped malformed local session row:', rowErr);
+          }
         }
       }
+      this.loadedUsers.add(normalizedUser);
     } catch (err) {
       console.warn('Failed to load local sessions:', err);
     }
   }
 
+  private ensureLocalLoaded(userId: string): void {
+    const normalized = UserStorageService.normalizeUserId(userId);
+    if (!this.loadedUsers.has(normalized)) {
+      this.loadFromLocalStorage(normalized);
+    }
+  }
+
   private persistToLocalStorage(userId?: string): void {
     if (typeof window === 'undefined') return;
+    const normalizedUser = userId ? UserStorageService.normalizeUserId(userId) : undefined;
     try {
       const userSessions = Array.from(this.inMemorySessions.values())
-        .filter((s) => !userId || s.userId === userId)
+        .filter((s) => !normalizedUser || UserStorageService.normalizeUserId(s.userId) === normalizedUser)
         .map((s) => this.mapToRow(s));
-      UserStorageService.setUserPracticeSessions(userSessions, userId);
+      UserStorageService.setUserPracticeSessions(userSessions, normalizedUser);
     } catch (err) {
       console.warn('Failed to persist local sessions:', err);
     }
   }
 
-  private isValidUUID(str: string): boolean {
+  private isValidUUID(str: string | null | undefined): boolean {
     if (!str || typeof str !== 'string') return false;
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     return uuidRegex.test(str.trim());
   }
 
-  public async findById(id: string): Promise<PracticeSession | null> {
+  private mapProviderToColumn(provider: string | null): string | null {
+    if (!provider || typeof provider !== 'string') return null;
+    const trimmed = provider.trim();
+    if (!trimmed) return null;
+    // Preserve readable model string (supported by TEXT column); also maps clean enum-like values safely
+    return trimmed;
+  }
+
+  public async findById(id: string, userId?: string): Promise<PracticeSession | null> {
     if (this.inMemorySessions.has(id)) {
-      return this.inMemorySessions.get(id)!;
+      const cached = this.inMemorySessions.get(id)!;
+      if (userId && UserStorageService.normalizeUserId(cached.userId) !== UserStorageService.normalizeUserId(userId)) {
+        return null;
+      }
+      return cached;
     }
 
-    if (!this.isValidUUID(id)) {
+    if (!isSupabaseConfigured() || !this.isValidUUID(id)) {
       return null;
     }
 
     try {
-      const { data, error } = await this.client
+      let query = this.client
         .from('practice_sessions')
         .select('*')
-        .eq('id', id)
-        .maybeSingle<PracticeSessionRow>();
+        .eq('id', id);
+
+      if (userId && this.isValidUUID(userId)) {
+        query = query.eq('user_id', userId);
+      }
+
+      const { data, error } = await query.maybeSingle<PracticeSessionRow>();
 
       if (error || !data) return null;
       const session = this.mapToDomain(data);
@@ -100,11 +133,14 @@ export class SupabaseSessionRepository implements ISessionRepository {
   }
 
   public async findRecentByUserId(userId: string, limit = 20): Promise<PracticeSession[]> {
+    this.ensureLocalLoaded(userId);
+    const normalizedUser = UserStorageService.normalizeUserId(userId);
+
     const memoryMatches = Array.from(this.inMemorySessions.values())
-      .filter((s) => s.userId === userId)
+      .filter((s) => UserStorageService.normalizeUserId(s.userId) === normalizedUser)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
-    if (!this.isValidUUID(userId)) {
+    if (!isSupabaseConfigured() || !this.isValidUUID(userId)) {
       return memoryMatches.slice(0, limit);
     }
 
@@ -117,45 +153,74 @@ export class SupabaseSessionRepository implements ISessionRepository {
         .limit(limit)
         .returns<PracticeSessionRow[]>();
 
-      if (error || !data || data.length === 0) return memoryMatches.slice(0, limit);
-      const dbSessions = data.map((row) => this.mapToDomain(row));
-      return dbSessions;
+      if (error || !data) {
+        if (error) {
+          console.warn(
+            'Supabase practice_sessions query failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
+        }
+        return memoryMatches.slice(0, limit);
+      }
+
+      const merged = new Map<string, PracticeSession>();
+      for (const localSession of memoryMatches) {
+        merged.set(localSession.id, localSession);
+      }
+      for (const row of data) {
+        const dbSession = this.mapToDomain(row);
+        this.inMemorySessions.set(dbSession.id, dbSession);
+        merged.set(dbSession.id, dbSession);
+      }
+
+      return Array.from(merged.values())
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .slice(0, limit);
     } catch {
       return memoryMatches.slice(0, limit);
     }
   }
 
   public async save(session: PracticeSession): Promise<void> {
-    // 1. Always cache in-memory and persist locally for zero-latency local operation
     this.inMemorySessions.set(session.id, session);
     this.persistToLocalStorage(session.userId);
 
-    // 2. Sync to Supabase if valid UUID
-    if (this.isValidUUID(session.id) && this.isValidUUID(session.userId)) {
+    if (isSupabaseConfigured() && this.isValidUUID(session.id) && this.isValidUUID(session.userId)) {
       try {
         const row = this.mapToRow(session);
-        await this.client.from('practice_sessions').insert(row);
+        const { error } = await this.client
+          .from('practice_sessions')
+          .upsert(row, { onConflict: 'id' });
+        if (error) {
+          console.warn(
+            'Supabase practice_sessions sync failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
+        }
       } catch (err) {
-        console.warn('Supabase practice_sessions sync skipped/failed:', err);
+        console.warn('Supabase practice_sessions sync error:', err);
       }
     }
   }
 
   public async update(session: PracticeSession): Promise<void> {
-    // 1. Always update in-memory and persist locally
     this.inMemorySessions.set(session.id, session);
     this.persistToLocalStorage(session.userId);
 
-    // 2. Sync to Supabase if valid UUID
-    if (this.isValidUUID(session.id) && this.isValidUUID(session.userId)) {
+    if (isSupabaseConfigured() && this.isValidUUID(session.id) && this.isValidUUID(session.userId)) {
       try {
         const row = this.mapToRow(session);
-        await this.client
+        const { error } = await this.client
           .from('practice_sessions')
-          .update(row)
-          .eq('id', session.id);
+          .upsert(row, { onConflict: 'id' });
+        if (error) {
+          console.warn(
+            'Supabase practice_sessions update failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
+        }
       } catch (err) {
-        console.warn('Supabase practice_sessions update skipped/failed:', err);
+        console.warn('Supabase practice_sessions update error:', err);
       }
     }
   }
@@ -164,76 +229,109 @@ export class SupabaseSessionRepository implements ISessionRepository {
     this.inMemorySessions.delete(id);
     this.persistToLocalStorage(userId);
 
-    if (this.isValidUUID(id) && this.isValidUUID(userId)) {
+    if (isSupabaseConfigured() && this.isValidUUID(id) && this.isValidUUID(userId)) {
       try {
-        await this.client
+        const { error } = await this.client
           .from('practice_sessions')
           .delete()
           .eq('id', id)
           .eq('user_id', userId);
+        if (error) {
+          console.warn(
+            'Supabase practice_sessions delete failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
+        }
       } catch (err) {
-        console.warn('Supabase delete skipped/failed:', err);
+        console.warn('Supabase delete error:', err);
       }
     }
   }
 
   public async getAggregatedStats(userId: string): Promise<AggregatedUserStats> {
-    // 1. If valid UUID, attempt to read from Supabase
-    if (this.isValidUUID(userId)) {
+    this.ensureLocalLoaded(userId);
+    const normalizedUser = UserStorageService.normalizeUserId(userId);
+
+    const localById = new Map<string, PracticeSession>();
+    for (const s of this.inMemorySessions.values()) {
+      if (UserStorageService.normalizeUserId(s.userId) === normalizedUser && s.overallScore !== null) {
+        localById.set(s.id, s);
+      }
+    }
+
+    type ScoreRow = {
+      id?: string;
+      overall_score: number | null;
+      pronunciation_score: number | null;
+      fluency_score: number | null;
+      lexical_score: number | null;
+      grammar_score: number | null;
+      duration_seconds: number | null;
+    };
+
+    const dbRowsById = new Map<string, ScoreRow>();
+
+    if (isSupabaseConfigured() && this.isValidUUID(userId)) {
       try {
         const { data, error } = await this.client
           .from('practice_sessions')
-          .select('overall_score, pronunciation_score, fluency_score, lexical_score, grammar_score, duration_seconds')
+          .select('id, overall_score, pronunciation_score, fluency_score, lexical_score, grammar_score, duration_seconds')
           .eq('user_id', userId)
           .not('overall_score', 'is', null)
-          .returns<Array<{
-            overall_score: number;
-            pronunciation_score: number;
-            fluency_score: number;
-            lexical_score: number;
-            grammar_score: number;
-            duration_seconds: number;
-          }>>();
+          .returns<ScoreRow[]>();
 
-        if (!error && data && data.length > 0) {
-          const totalSessions = data.length;
-          let sumOverall = 0;
-          let sumP = 0;
-          let sumF = 0;
-          let sumL = 0;
-          let sumG = 0;
-          let totalSeconds = 0;
-
-          for (const s of data) {
-            sumOverall += s.overall_score;
-            sumP += s.pronunciation_score;
-            sumF += s.fluency_score;
-            sumL += s.lexical_score;
-            sumG += s.grammar_score;
-            totalSeconds += s.duration_seconds;
+        if (!error && data) {
+          for (const row of data) {
+            if (row.id && row.overall_score !== null) {
+              dbRowsById.set(row.id, row);
+            }
           }
-
-          return {
-            totalSessions,
-            totalDurationMinutes: Math.round(totalSeconds / 60),
-            averageOverallBand: BandScore.fromRawAverage(sumOverall / totalSessions),
-            averagePronunciation: BandScore.fromRawAverage(sumP / totalSessions),
-            averageFluency: BandScore.fromRawAverage(sumF / totalSessions),
-            averageLexical: BandScore.fromRawAverage(sumL / totalSessions),
-            averageGrammar: BandScore.fromRawAverage(sumG / totalSessions),
-          };
+        } else if (error) {
+          console.warn(
+            'Supabase getAggregatedStats failed:',
+            SensitiveDataRedactor.redactString(error.message)
+          );
         }
       } catch {
         // Fall back to local calculation
       }
     }
 
-    // 2. Reliable Local Calculation from in-memory / local storage
-    const localMatches = Array.from(this.inMemorySessions.values()).filter(
-      (s) => s.userId === userId && s.overallScore !== null
-    );
+    // Merge DB rows with unsynced local sessions (deduplicated by ID, preferring DB values)
+    const combinedEntries: Array<{
+      overall: number | null;
+      pronunciation: number | null;
+      fluency: number | null;
+      lexical: number | null;
+      grammar: number | null;
+      durationSeconds: number;
+    }> = [];
 
-    if (localMatches.length === 0) {
+    for (const row of dbRowsById.values()) {
+      combinedEntries.push({
+        overall: row.overall_score,
+        pronunciation: row.pronunciation_score,
+        fluency: row.fluency_score,
+        lexical: row.lexical_score,
+        grammar: row.grammar_score,
+        durationSeconds: Math.max(0, row.duration_seconds ?? 0),
+      });
+    }
+
+    for (const [id, session] of localById.entries()) {
+      if (!dbRowsById.has(id)) {
+        combinedEntries.push({
+          overall: session.overallScore ? session.overallScore.getValue() : null,
+          pronunciation: session.pronunciationScore ? session.pronunciationScore.getValue() : null,
+          fluency: session.fluencyScore ? session.fluencyScore.getValue() : null,
+          lexical: session.lexicalScore ? session.lexicalScore.getValue() : null,
+          grammar: session.grammarScore ? session.grammarScore.getValue() : null,
+          durationSeconds: Math.max(0, session.durationSeconds),
+        });
+      }
+    }
+
+    if (combinedEntries.length === 0) {
       return {
         totalSessions: 0,
         totalDurationMinutes: 0,
@@ -245,42 +343,69 @@ export class SupabaseSessionRepository implements ISessionRepository {
       };
     }
 
-    const totalSessions = localMatches.length;
     let sumOverall = 0;
+    let countOverall = 0;
     let sumP = 0;
+    let countP = 0;
     let sumF = 0;
+    let countF = 0;
     let sumL = 0;
+    let countL = 0;
     let sumG = 0;
+    let countG = 0;
     let totalSeconds = 0;
 
-    for (const s of localMatches) {
-      sumOverall += s.overallScore ? s.overallScore.getValue() : 6.0;
-      sumP += s.pronunciationScore ? s.pronunciationScore.getValue() : 6.0;
-      sumF += s.fluencyScore ? s.fluencyScore.getValue() : 6.0;
-      sumL += s.lexicalScore ? s.lexicalScore.getValue() : 6.0;
-      sumG += s.grammarScore ? s.grammarScore.getValue() : 6.0;
-      totalSeconds += s.durationSeconds || 60;
+    for (const entry of combinedEntries) {
+      if (typeof entry.overall === 'number' && Number.isFinite(entry.overall)) {
+        sumOverall += entry.overall;
+        countOverall++;
+      }
+      if (typeof entry.pronunciation === 'number' && Number.isFinite(entry.pronunciation)) {
+        sumP += entry.pronunciation;
+        countP++;
+      }
+      if (typeof entry.fluency === 'number' && Number.isFinite(entry.fluency)) {
+        sumF += entry.fluency;
+        countF++;
+      }
+      if (typeof entry.lexical === 'number' && Number.isFinite(entry.lexical)) {
+        sumL += entry.lexical;
+        countL++;
+      }
+      if (typeof entry.grammar === 'number' && Number.isFinite(entry.grammar)) {
+        sumG += entry.grammar;
+        countG++;
+      }
+      totalSeconds += entry.durationSeconds;
     }
 
     return {
-      totalSessions,
+      totalSessions: combinedEntries.length,
       totalDurationMinutes: Math.round(totalSeconds / 60),
-      averageOverallBand: BandScore.fromRawAverage(sumOverall / totalSessions),
-      averagePronunciation: BandScore.fromRawAverage(sumP / totalSessions),
-      averageFluency: BandScore.fromRawAverage(sumF / totalSessions),
-      averageLexical: BandScore.fromRawAverage(sumL / totalSessions),
-      averageGrammar: BandScore.fromRawAverage(sumG / totalSessions),
+      averageOverallBand: countOverall > 0 ? BandScore.fromRawAverage(sumOverall / countOverall) : null,
+      averagePronunciation: countP > 0 ? BandScore.fromRawAverage(sumP / countP) : null,
+      averageFluency: countF > 0 ? BandScore.fromRawAverage(sumF / countF) : null,
+      averageLexical: countL > 0 ? BandScore.fromRawAverage(sumL / countL) : null,
+      averageGrammar: countG > 0 ? BandScore.fromRawAverage(sumG / countG) : null,
     };
   }
 
   private mapToDomain(row: PracticeSessionRow): PracticeSession {
     let metrics: SpeechMetrics | null = null;
-    if (row.words_per_minute !== null && row.hesitation_count !== null) {
+    if (
+      typeof row.words_per_minute === 'number' &&
+      Number.isFinite(row.words_per_minute) &&
+      row.words_per_minute >= 0 &&
+      typeof row.hesitation_count === 'number' &&
+      Number.isFinite(row.hesitation_count) &&
+      row.hesitation_count >= 0
+    ) {
+      const safeCount = Math.floor(row.hesitation_count);
       metrics = SpeechMetrics.create({
         wpm: row.words_per_minute,
-        hesitationCount: row.hesitation_count,
-        silenceDurations: new Array(row.hesitation_count).fill(0.8), // Minimum standard
-        totalDurationSeconds: row.duration_seconds,
+        hesitationCount: safeCount,
+        silenceDurations: new Array(safeCount).fill(0.8),
+        totalDurationSeconds: Math.max(0, row.duration_seconds || 0),
       });
     }
 
@@ -292,7 +417,7 @@ export class SupabaseSessionRepository implements ISessionRepository {
       topicId: row.topic_id,
       mode: row.mode as PracticeMode,
       status,
-      durationSeconds: row.duration_seconds,
+      durationSeconds: Math.max(0, row.duration_seconds || 0),
       speechMetrics: metrics,
       overallScore: row.overall_score !== null ? BandScore.fromRawAverage(row.overall_score) : null,
       pronunciationScore: row.pronunciation_score !== null ? BandScore.fromRawAverage(row.pronunciation_score) : null,
@@ -307,10 +432,12 @@ export class SupabaseSessionRepository implements ISessionRepository {
   }
 
   private mapToRow(session: PracticeSession): PracticeSessionRow {
+    // PostgreSQL practice_sessions.topic_id is a nullable UUID FK; store null for non-UUID preset IDs
+    const dbTopicId = this.isValidUUID(session.topicId) ? session.topicId : null;
     return {
       id: session.id,
       user_id: session.userId,
-      topic_id: session.topicId,
+      topic_id: dbTopicId,
       mode: session.mode,
       duration_seconds: session.durationSeconds,
       overall_score: session.overallScore ? session.overallScore.getValue() : null,
@@ -329,7 +456,7 @@ export class SupabaseSessionRepository implements ISessionRepository {
         grammarCorrections: [],
         vocabularyEnhancements: [],
       },
-      ai_provider_used: session.aiProviderUsed,
+      ai_provider_used: this.mapProviderToColumn(session.aiProviderUsed),
       created_at: session.createdAt.toISOString(),
     };
   }

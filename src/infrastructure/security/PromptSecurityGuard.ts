@@ -90,34 +90,126 @@ export class PromptSecurityGuard {
   }
 
   /**
-   * Resiliently extracts and parses JSON from raw LLM output using Regex /\{[\s\S]*\}/
-   * Strips markdown fences, preambles, and postscripts.
+   * Removes trailing commas outside of JSON string literals without mutating string content.
+   */
+  private static stripTrailingCommasOutsideStrings(jsonText: string): string {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+
+    for (let i = 0; i < jsonText.length; i++) {
+      const ch = jsonText[i]!;
+      if (inString) {
+        out += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+        out += ch;
+        continue;
+      }
+
+      if (ch === ',') {
+        let j = i + 1;
+        while (j < jsonText.length && /\s/.test(jsonText[j]!)) {
+          j++;
+        }
+        const nextNonWs = jsonText[j];
+        if (nextNonWs === '}' || nextNonWs === ']') {
+          continue; // drop trailing comma outside strings
+        }
+      }
+
+      out += ch;
+    }
+
+    return out;
+  }
+
+  /**
+   * Scans text for balanced top-level `{...}` JSON object candidates, respecting string literals.
+   */
+  private static extractJsonCandidates(text: string): string[] {
+    const candidates: string[] = [];
+    let inString = false;
+    let escaped = false;
+    let depth = 0;
+    let startIdx = -1;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+
+      if (ch === '{') {
+        if (depth === 0) {
+          startIdx = i;
+        }
+        depth++;
+      } else if (ch === '}') {
+        if (depth > 0) {
+          depth--;
+          if (depth === 0 && startIdx !== -1) {
+            candidates.push(text.slice(startIdx, i + 1));
+            startIdx = -1;
+          }
+        }
+      }
+    }
+
+    return candidates;
+  }
+
+  /**
+   * Resiliently extracts and parses JSON objects from raw LLM output using balanced-brace scanning.
+   * Strips markdown fences, preambles, and postscripts without corrupting string literals.
    */
   public static cleanAndParseJSON<T = any>(rawText: string): T | null {
     if (!rawText || typeof rawText !== 'string') return null;
     let cleaned = rawText.trim();
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
 
-    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
-
-    try {
-      return JSON.parse(jsonMatch[0]) as T;
-    } catch {
+    const candidates = PromptSecurityGuard.extractJsonCandidates(cleaned);
+    for (const candidate of candidates) {
       try {
-        const relaxed = jsonMatch[0]
-          .replace(/,\s*([\]}])/g, '$1')
-          .replace(/[\u0000-\u001F\u007F-\u009F]/g, '');
-        return JSON.parse(relaxed) as T;
+        return JSON.parse(candidate) as T;
       } catch {
-        return null;
+        try {
+          const relaxed = PromptSecurityGuard.stripTrailingCommasOutsideStrings(candidate);
+          return JSON.parse(relaxed) as T;
+        } catch {
+          // try next balanced JSON candidate if prose had a `{...}` snippet first
+        }
       }
     }
+
+    return null;
   }
 
   /**
    * Strips markdown code fences (e.g. ```json ... ```) and parses the JSON payload.
-   * Validates against a Zod schema to ensure structural type safety with graceful fallback.
+   * Strictly validates against a Zod schema to enforce structural type safety.
    */
   public static parseAndValidateJSON<T>(rawAiResponse: string, schema: z.ZodSchema<T>): T {
     if (!rawAiResponse || typeof rawAiResponse !== 'string') {
@@ -131,8 +223,10 @@ export class PromptSecurityGuard {
 
     const validationResult = schema.safeParse(parsed);
     if (!validationResult.success) {
-      // Safe fallback: Return parsed object directly without throwing fatal exception
-      return parsed as T;
+      const issues = validationResult.error.issues
+        .map((issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`)
+        .join('; ');
+      throw new Error(`AI response failed schema validation: ${issues}`);
     }
 
     return validationResult.data;

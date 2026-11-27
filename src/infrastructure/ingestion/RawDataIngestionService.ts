@@ -1,9 +1,15 @@
-import { dexieDb, RawQuestionRecord, OfflineDictionaryRecord } from '../database/dexie/TamSpeakDexieDatabase';
+import {
+  dexieDb,
+  RawQuestionRecord,
+  OfflineDictionaryRecord,
+  CustomVocabularyRecord,
+} from '../database/dexie/TamSpeakDexieDatabase';
 import {
   RawDataValidator,
   RawQuestionInput,
   RawVocabularyInput,
   RawLexiconInput,
+  rawQuestionSchema,
   rawLexiconEntrySchema,
 } from './RawDataValidator';
 import { InvalidRawDataError } from '../../domain/errors/DomainErrors';
@@ -20,9 +26,11 @@ export interface IngestionResult {
  * Ingests:
  * 1. Question Banks (IELTS Part 1/2/3, Roleplays, Interviews) -> IndexedDB rawQuestions
  * 2. CMUdict Offline IPA Lexicon -> IndexedDB offlineDictionary (0ms, 0-token IPA lookup)
- * 3. Custom Vocabulary Lists -> Dexie / Supabase
+ * 3. Custom Vocabulary Lists -> IndexedDB customVocabulary (+ offlineDictionary when IPA present)
  */
 export class RawDataIngestionService {
+  private static readonly LEXICON_CHUNK_SIZE = 1000;
+
   /**
    * Ingests Question Bank data from JSON string.
    */
@@ -41,8 +49,9 @@ export class RawDataIngestionService {
     }
 
     const validatedList = RawDataValidator.validateQuestionsBatch(parsed);
+    const now = Date.now();
     const records: RawQuestionRecord[] = validatedList.map((item, index) => ({
-      id: item.id ?? `q-${Date.now()}-${index}`,
+      id: item.id ?? `q-${now}-${index}`,
       category: item.category,
       topic: item.topic,
       part: item.part,
@@ -53,7 +62,9 @@ export class RawDataIngestionService {
       createdAt: new Date(),
     }));
 
-    await dexieDb.rawQuestions.bulkPut(records);
+    if (records.length > 0) {
+      await dexieDb.rawQuestions.bulkPut(records);
+    }
 
     return {
       successCount: records.length,
@@ -65,6 +76,7 @@ export class RawDataIngestionService {
   /**
    * Ingests Question Bank from CSV text.
    * CSV Header Expected: category,topic,part,questionText,targetKeywords
+   * Validates per-row so invalid rows are reported in `errors` without discarding valid rows.
    */
   public async ingestQuestionsFromCSV(csvContent: string): Promise<IngestionResult> {
     RawDataValidator.validateFileSize(new Blob([csvContent]).size);
@@ -85,36 +97,41 @@ export class RawDataIngestionService {
       throw new InvalidRawDataError('CSV header must contain "category", "topic", and "questionText" columns.');
     }
 
-    const rawBatch: unknown[] = [];
+    const validatedList: RawQuestionInput[] = [];
     const errors: string[] = [];
 
     for (let i = 1; i < rows.length; i++) {
       const row = rows[i]!;
       if (row.length === 0 || (row.length === 1 && row[0]?.trim() === '')) continue;
 
-      try {
-        const category = RawDataValidator.sanitizeCSVCell(row[catIdx] ?? '');
-        const topic = RawDataValidator.sanitizeCSVCell(row[topicIdx] ?? '');
-        const part = partIdx !== -1 && row[partIdx] ? parseInt(row[partIdx]!, 10) : undefined;
-        const questionText = RawDataValidator.sanitizeCSVCell(row[questionIdx] ?? '');
-        const rawKeywords = keywordsIdx !== -1 && row[keywordsIdx] ? row[keywordsIdx]!.split(';') : [];
-        const targetKeywords = rawKeywords.map((k) => RawDataValidator.sanitizeCSVCell(k.trim())).filter(Boolean);
+      const category = RawDataValidator.sanitizeString(row[catIdx] ?? '').trim();
+      const topic = RawDataValidator.sanitizeString(row[topicIdx] ?? '').trim();
+      const rawPart = partIdx !== -1 && row[partIdx] ? parseInt(row[partIdx]!.trim(), 10) : undefined;
+      const questionText = RawDataValidator.sanitizeString(row[questionIdx] ?? '').trim();
+      const rawKeywords = keywordsIdx !== -1 && row[keywordsIdx] ? row[keywordsIdx]!.split(';') : [];
+      const targetKeywords = rawKeywords
+        .map((k) => RawDataValidator.sanitizeString(k).trim())
+        .filter(Boolean);
 
-        rawBatch.push({
-          category,
-          topic,
-          part: Number.isNaN(part) ? undefined : part,
-          questionText,
-          targetKeywords,
-        });
-      } catch (err) {
-        errors.push(`Row ${i}: ${(err as Error).message}`);
+      const candidate = RawDataValidator.sanitizeObject({
+        category,
+        topic,
+        part: rawPart !== undefined && !Number.isNaN(rawPart) ? rawPart : undefined,
+        questionText,
+        targetKeywords,
+      });
+
+      const parsed = rawQuestionSchema.safeParse(candidate);
+      if (parsed.success) {
+        validatedList.push(parsed.data);
+      } else {
+        errors.push(`Row ${i}: ${parsed.error.issues.map((e) => e.message).join(', ')}`);
       }
     }
 
-    const validatedList = RawDataValidator.validateQuestionsBatch(rawBatch);
+    const now = Date.now();
     const records: RawQuestionRecord[] = validatedList.map((item, index) => ({
-      id: item.id ?? `q-csv-${Date.now()}-${index}`,
+      id: item.id ?? `q-csv-${now}-${index}`,
       category: item.category,
       topic: item.topic,
       part: item.part,
@@ -125,7 +142,9 @@ export class RawDataIngestionService {
       createdAt: new Date(),
     }));
 
-    await dexieDb.rawQuestions.bulkPut(records);
+    if (records.length > 0) {
+      await dexieDb.rawQuestions.bulkPut(records);
+    }
 
     return {
       successCount: records.length,
@@ -149,13 +168,21 @@ export class RawDataIngestionService {
     const lines = markdownContent.split('\n');
     let currentTopic = 'General Speaking';
     const batch: RawQuestionInput[] = [];
+    const defaultPart =
+      defaultCategory === 'ielts_part1'
+        ? 1
+        : defaultCategory === 'ielts_part2'
+          ? 2
+          : defaultCategory === 'ielts_part3'
+            ? 3
+            : undefined;
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line) continue;
 
       if (line.startsWith('#')) {
-        currentTopic = line.replace(/^#+\s*/, '').trim();
+        currentTopic = RawDataValidator.sanitizeString(line.replace(/^#+\s*/, '').trim());
       } else if (line.startsWith('-') || line.startsWith('*') || /^\d+\./.test(line)) {
         let questionText = line.replace(/^(?:[-*]|\d+\.)\s*/, '').trim();
         const keywords: string[] = [];
@@ -171,16 +198,18 @@ export class RawDataIngestionService {
           batch.push({
             category: defaultCategory,
             topic: currentTopic,
+            part: defaultPart,
             questionText: RawDataValidator.sanitizeString(questionText),
-            targetKeywords: keywords.map(RawDataValidator.sanitizeString),
+            targetKeywords: keywords.map(RawDataValidator.sanitizeString).filter(Boolean),
           });
         }
       }
     }
 
     const validatedList = RawDataValidator.validateQuestionsBatch(batch);
+    const now = Date.now();
     const records: RawQuestionRecord[] = validatedList.map((item, index) => ({
-      id: `q-md-${Date.now()}-${index}`,
+      id: `q-md-${now}-${index}`,
       category: item.category,
       topic: item.topic,
       part: item.part,
@@ -189,7 +218,9 @@ export class RawDataIngestionService {
       createdAt: new Date(),
     }));
 
-    await dexieDb.rawQuestions.bulkPut(records);
+    if (records.length > 0) {
+      await dexieDb.rawQuestions.bulkPut(records);
+    }
 
     return {
       successCount: records.length,
@@ -200,14 +231,21 @@ export class RawDataIngestionService {
 
   /**
    * Ingests batch CMUdict / Lexicon records into Dexie offline dictionary.
-   * Enables 0-token, 0ms IPA phonetic lookups on the client.
+   * Enforces size limits, sanitizes payloads, and chunks writes for IndexedDB stability.
    */
   public async ingestCMUDictLexicon(lexiconEntries: RawLexiconInput[]): Promise<IngestionResult> {
+    if (!Array.isArray(lexiconEntries)) {
+      throw new InvalidRawDataError('Expected array of lexicon objects.');
+    }
+
+    RawDataValidator.validateFileSize(new Blob([JSON.stringify(lexiconEntries)]).size);
+
     const records: OfflineDictionaryRecord[] = [];
     const errors: string[] = [];
 
     for (let i = 0; i < lexiconEntries.length; i++) {
-      const parsed = rawLexiconEntrySchema.safeParse(lexiconEntries[i]);
+      const sanitized = RawDataValidator.sanitizeObject(lexiconEntries[i]);
+      const parsed = rawLexiconEntrySchema.safeParse(sanitized);
       if (parsed.success) {
         records.push({
           word: parsed.data.word.toLowerCase(),
@@ -220,7 +258,10 @@ export class RawDataIngestionService {
       }
     }
 
-    await dexieDb.bulkInsertDictionary(records);
+    for (let offset = 0; offset < records.length; offset += RawDataIngestionService.LEXICON_CHUNK_SIZE) {
+      const chunk = records.slice(offset, offset + RawDataIngestionService.LEXICON_CHUNK_SIZE);
+      await dexieDb.bulkInsertDictionary(chunk);
+    }
 
     return {
       successCount: records.length,
@@ -230,7 +271,8 @@ export class RawDataIngestionService {
   }
 
   /**
-   * Ingests custom vocabulary list from JSON.
+   * Ingests custom vocabulary list from JSON, preserving all definitions, examples,
+   * collocations, and synonyms in `customVocabulary` while also indexing IPA entries.
    */
   public async ingestVocabularyFromJSON(jsonString: string): Promise<IngestionResult> {
     RawDataValidator.validateFileSize(new Blob([jsonString]).size);
@@ -247,13 +289,29 @@ export class RawDataIngestionService {
     }
 
     const validatedList: RawVocabularyInput[] = RawDataValidator.validateVocabularyBatch(parsed);
+    const now = new Date();
 
-    // Prepare dictionary records for client-side search
+    const vocabRecords: CustomVocabularyRecord[] = validatedList.map((v) => ({
+      word: v.word.trim().toLowerCase(),
+      ipa: v.ipa,
+      definitionEn: v.definitionEn,
+      definitionVi: v.definitionVi,
+      exampleSentence: v.exampleSentence,
+      collocations: v.collocations,
+      synonyms: v.synonyms,
+      createdAt: now,
+    }));
+
+    if (vocabRecords.length > 0) {
+      await dexieDb.customVocabulary.bulkPut(vocabRecords);
+    }
+
+    // Also index entries with IPA into offlineDictionary for 0ms phonetic lookup
     const dictionaryRecords: OfflineDictionaryRecord[] = validatedList
-      .filter((v) => v.ipa)
+      .filter((v) => v.ipa && v.ipa.trim().length > 0)
       .map((v) => ({
-        word: v.word.toLowerCase(),
-        ipa: v.ipa!,
+        word: v.word.trim().toLowerCase(),
+        ipa: v.ipa!.trim(),
         syllables: [],
         stressPattern: '',
       }));

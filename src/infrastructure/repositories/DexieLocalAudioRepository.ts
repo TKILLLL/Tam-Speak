@@ -26,34 +26,39 @@ export class DexieLocalAudioRepository implements ILocalAudioRepository {
   }
 
   public async getAudio(id: string, userId?: string): Promise<StoredAudioPayload | null> {
-    const record = await dexieDb.audioRecordings.get(id);
-    if (!record) return null;
-    if (userId && record.userId !== userId) {
+    try {
+      const record = await dexieDb.audioRecordings.get(id);
+      if (!record) return null;
+      if (userId && record.userId !== userId) {
+        return null;
+      }
+
+      return {
+        id: record.id,
+        userId: record.userId,
+        sessionId: record.sessionId,
+        blob: record.audioBlob,
+        mimeType: record.mimeType,
+        durationSeconds: record.durationSeconds,
+        recordedAt: record.recordedAt,
+        isBookmarked: record.isBookmarked,
+        ttlExpiresAt: record.ttlExpiresAt,
+      };
+    } catch (err) {
+      console.warn('DexieLocalAudioRepository.getAudio failed:', err);
       return null;
     }
-
-    return {
-      id: record.id,
-      userId: record.userId,
-      sessionId: record.sessionId,
-      blob: record.audioBlob,
-      mimeType: record.mimeType,
-      durationSeconds: record.durationSeconds,
-      recordedAt: record.recordedAt,
-      isBookmarked: record.isBookmarked,
-      ttlExpiresAt: record.ttlExpiresAt,
-    };
   }
 
-  public async setBookmark(id: string, isBookmarked: boolean): Promise<void> {
-    await dexieDb.setBookmarkStatus(id, isBookmarked);
+  public async setBookmark(id: string, isBookmarked: boolean, userId?: string): Promise<void> {
+    await dexieDb.setBookmarkStatus(id, isBookmarked, userId);
   }
 
   public async purgeExpiredAudio(userId?: string): Promise<number> {
     return await dexieDb.purgeExpiredAudioRecordings(userId);
   }
 
-  public async clearUserData(userId: string): Promise<void> {
-    await dexieDb.clearUserDataOnLogout(userId);
+  public async clearUserData(userId: string, includeBookmarked = false): Promise<void> {
+    await dexieDb.clearUserDataOnLogout(userId, includeBookmarked);
   }
 }

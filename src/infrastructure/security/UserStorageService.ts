@@ -15,6 +15,17 @@ export interface UserSettingsBundle {
 }
 
 export class UserStorageService {
+  private static readonly KNOWN_USER_SUBKEYS: readonly string[] = [
+    'settings',
+    'vault_gemini',
+    'voice_overrides',
+    'custom_topics',
+    'onboarding_completed',
+    'onboarding_draft',
+    'profile',
+    'practice_sessions',
+  ];
+
   private static readonly LEGACY_GLOBAL_KEYS: string[] = [
     'tamspeak_user_settings',
     'tamspeak-storage',
@@ -31,13 +42,32 @@ export class UserStorageService {
     'tamspeak_admin',
   ];
 
+  private static readonly GUEST_GLOBAL_KEYS: readonly string[] = [
+    'tamspeak_visited_before',
+    'tamspeak_guest_trial_turns',
+  ];
+
+  private static debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private static pendingValues = new Map<string, string>();
+
+  /**
+   * Canonicalizes userId so unauthenticated callers ('', null, undefined, 'guest', 'guest-user')
+   * map deterministically to the single isolated 'guest' partition.
+   */
+  public static normalizeUserId(userId?: string | null): string {
+    const trimmed = typeof userId === 'string' ? userId.trim() : '';
+    if (!trimmed || trimmed === 'guest' || trimmed === 'guest-user') {
+      return 'guest';
+    }
+    return trimmed;
+  }
+
   /**
    * Generates a strictly namespaced key for a given user.
-   * If userId is missing, uses the isolated 'guest' partition.
+   * If userId is missing or guest, uses the isolated 'guest' partition.
    */
   public static getKey(subKey: string, userId?: string | null): string {
-    const safeUserId = userId && userId.trim().length > 0 ? userId.trim() : 'guest';
-    return `tamspeak_${subKey}_${safeUserId}`;
+    return `tamspeak_${subKey}_${UserStorageService.normalizeUserId(userId)}`;
   }
 
   /**
@@ -56,10 +86,41 @@ export class UserStorageService {
     }
   }
 
-  private static debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Cancels any pending debounced writes for a specific key.
+   */
+  private static cancelPendingWriteForKey(key: string): void {
+    const existing = UserStorageService.debounceTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+      UserStorageService.debounceTimers.delete(key);
+    }
+    UserStorageService.pendingValues.delete(key);
+  }
 
   /**
-   * Writes to localStorage with a debounce delay to prevent synchronous main-thread blocking.
+   * Cancels all pending debounced writes belonging to a given user.
+   */
+  public static cancelPendingWritesForUser(userId?: string | null): void {
+    for (const subKey of UserStorageService.KNOWN_USER_SUBKEYS) {
+      UserStorageService.cancelPendingWriteForKey(UserStorageService.getKey(subKey, userId));
+    }
+  }
+
+  /**
+   * Cancels all pending debounced writes across all users (e.g., on auth boundary reset).
+   */
+  public static cancelAllPendingWrites(): void {
+    for (const timer of UserStorageService.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    UserStorageService.debounceTimers.clear();
+    UserStorageService.pendingValues.clear();
+  }
+
+  /**
+   * Writes to localStorage with a debounce delay while keeping pending value readable in-memory
+   * so immediate synchronous reads never observe stale data.
    */
   public static setItemDebounced(key: string, value: string, delayMs = 300): void {
     if (typeof window === 'undefined' || !window.localStorage) return;
@@ -67,6 +128,7 @@ export class UserStorageService {
     if (existing) {
       clearTimeout(existing);
     }
+    UserStorageService.pendingValues.set(key, value);
     const timer = setTimeout(() => {
       try {
         window.localStorage.setItem(key, value);
@@ -74,15 +136,47 @@ export class UserStorageService {
         // ignore
       }
       UserStorageService.debounceTimers.delete(key);
+      UserStorageService.pendingValues.delete(key);
     }, delayMs);
     UserStorageService.debounceTimers.set(key, timer);
   }
 
-  // --- Settings ---
-  public static getUserSettings(userId?: string | null): UserSettingsBundle | null {
+  private static readItem(key: string): string | null {
+    if (UserStorageService.pendingValues.has(key)) {
+      return UserStorageService.pendingValues.get(key) ?? null;
+    }
     if (typeof window === 'undefined' || !window.localStorage) return null;
     try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('settings', userId));
+      return window.localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  private static writeItemImmediate(key: string, value: string): void {
+    UserStorageService.cancelPendingWriteForKey(key);
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      // ignore
+    }
+  }
+
+  private static removeItemImmediate(key: string): void {
+    UserStorageService.cancelPendingWriteForKey(key);
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // ignore
+    }
+  }
+
+  // --- Settings ---
+  public static getUserSettings(userId?: string | null): UserSettingsBundle | null {
+    try {
+      const raw = UserStorageService.readItem(UserStorageService.getKey('settings', userId));
       return raw ? JSON.parse(raw) : null;
     } catch {
       return null;
@@ -90,7 +184,8 @@ export class UserStorageService {
   }
 
   public static setUserSettings(settings: UserSettingsBundle, userId?: string | null): void {
-    UserStorageService.setItemDebounced(
+    // Write synchronously so subsequent synchronous reads/updates (e.g. setSpeechRate) never clobber updates.
+    UserStorageService.writeItemImmediate(
       UserStorageService.getKey('settings', userId),
       JSON.stringify(settings)
     );
@@ -98,43 +193,27 @@ export class UserStorageService {
 
   // --- Personal Gemini API Key (Vault) ---
   public static getUserPersonalApiKey(userId?: string | null): string | null {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
-    try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('vault_gemini', userId));
-      return raw && raw.trim().length > 0 ? raw.trim() : null;
-    } catch {
-      return null;
-    }
+    const raw = UserStorageService.readItem(UserStorageService.getKey('vault_gemini', userId));
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
   }
 
   public static setUserPersonalApiKey(key: string | null, userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      const storageKey = UserStorageService.getKey('vault_gemini', userId);
-      if (!key || key.trim().length === 0) {
-        window.localStorage.removeItem(storageKey);
-      } else {
-        window.localStorage.setItem(storageKey, key.trim());
-      }
-    } catch {
-      // ignore
+    const storageKey = UserStorageService.getKey('vault_gemini', userId);
+    if (!key || key.trim().length === 0) {
+      UserStorageService.removeItemImmediate(storageKey);
+    } else {
+      UserStorageService.writeItemImmediate(storageKey, key.trim());
     }
   }
 
   public static clearUserPersonalApiKey(userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.removeItem(UserStorageService.getKey('vault_gemini', userId));
-    } catch {
-      // ignore
-    }
+    UserStorageService.removeItemImmediate(UserStorageService.getKey('vault_gemini', userId));
   }
 
   // --- Voice Overrides ---
   public static getUserVoiceOverrides(userId?: string | null): Record<string, string> {
-    if (typeof window === 'undefined' || !window.localStorage) return {};
     try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('voice_overrides', userId));
+      const raw = UserStorageService.readItem(UserStorageService.getKey('voice_overrides', userId));
       return raw ? JSON.parse(raw) : {};
     } catch {
       return {};
@@ -145,22 +224,16 @@ export class UserStorageService {
     overrides: Record<string, string>,
     userId?: string | null
   ): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.setItem(
-        UserStorageService.getKey('voice_overrides', userId),
-        JSON.stringify(overrides)
-      );
-    } catch {
-      // ignore
-    }
+    UserStorageService.writeItemImmediate(
+      UserStorageService.getKey('voice_overrides', userId),
+      JSON.stringify(overrides)
+    );
   }
 
   // --- Custom Topics ---
   public static getUserCustomTopics(userId?: string | null): any[] {
-    if (typeof window === 'undefined' || !window.localStorage) return [];
     try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('custom_topics', userId));
+      const raw = UserStorageService.readItem(UserStorageService.getKey('custom_topics', userId));
       return raw ? JSON.parse(raw) : [];
     } catch {
       return [];
@@ -168,46 +241,30 @@ export class UserStorageService {
   }
 
   public static setUserCustomTopics(topics: any[], userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.setItem(
-        UserStorageService.getKey('custom_topics', userId),
-        JSON.stringify(topics)
-      );
-    } catch {
-      // ignore
-    }
+    UserStorageService.writeItemImmediate(
+      UserStorageService.getKey('custom_topics', userId),
+      JSON.stringify(topics)
+    );
   }
 
   // --- Onboarding Completion & Draft ---
   public static getUserOnboardingCompleted(userId?: string | null): boolean {
-    if (typeof window === 'undefined' || !window.localStorage) return false;
-    try {
-      return (
-        window.localStorage.getItem(UserStorageService.getKey('onboarding_completed', userId)) ===
-        'true'
-      );
-    } catch {
-      return false;
-    }
+    return (
+      UserStorageService.readItem(UserStorageService.getKey('onboarding_completed', userId)) ===
+      'true'
+    );
   }
 
   public static setUserOnboardingCompleted(completed: boolean, userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.setItem(
-        UserStorageService.getKey('onboarding_completed', userId),
-        String(completed)
-      );
-    } catch {
-      // ignore
-    }
+    UserStorageService.writeItemImmediate(
+      UserStorageService.getKey('onboarding_completed', userId),
+      String(completed)
+    );
   }
 
   public static getUserOnboardingDraft(userId?: string | null): any | null {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
     try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('onboarding_draft', userId));
+      const raw = UserStorageService.readItem(UserStorageService.getKey('onboarding_draft', userId));
       return raw ? JSON.parse(raw) : null;
     } catch {
       return null;
@@ -215,31 +272,20 @@ export class UserStorageService {
   }
 
   public static setUserOnboardingDraft(draft: any, userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.setItem(
-        UserStorageService.getKey('onboarding_draft', userId),
-        JSON.stringify(draft)
-      );
-    } catch {
-      // ignore
-    }
+    UserStorageService.writeItemImmediate(
+      UserStorageService.getKey('onboarding_draft', userId),
+      JSON.stringify(draft)
+    );
   }
 
   public static clearUserOnboardingDraft(userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.removeItem(UserStorageService.getKey('onboarding_draft', userId));
-    } catch {
-      // ignore
-    }
+    UserStorageService.removeItemImmediate(UserStorageService.getKey('onboarding_draft', userId));
   }
 
   // --- Profile Cache ---
   public static getUserProfile(userId?: string | null): any | null {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
     try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('profile', userId));
+      const raw = UserStorageService.readItem(UserStorageService.getKey('profile', userId));
       return raw ? JSON.parse(raw) : null;
     } catch {
       return null;
@@ -247,22 +293,18 @@ export class UserStorageService {
   }
 
   public static setUserProfile(profile: any, userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.setItem(
-        UserStorageService.getKey('profile', userId),
-        JSON.stringify(profile)
-      );
-    } catch {
-      // ignore
-    }
+    UserStorageService.writeItemImmediate(
+      UserStorageService.getKey('profile', userId),
+      JSON.stringify(profile)
+    );
   }
 
   // --- Practice Sessions ---
   public static getUserPracticeSessions(userId?: string | null): any[] {
-    if (typeof window === 'undefined' || !window.localStorage) return [];
     try {
-      const raw = window.localStorage.getItem(UserStorageService.getKey('practice_sessions', userId));
+      const raw = UserStorageService.readItem(
+        UserStorageService.getKey('practice_sessions', userId)
+      );
       return raw ? JSON.parse(raw) : [];
     } catch {
       return [];
@@ -270,39 +312,30 @@ export class UserStorageService {
   }
 
   public static setUserPracticeSessions(sessions: any[], userId?: string | null): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      window.localStorage.setItem(
-        UserStorageService.getKey('practice_sessions', userId),
-        JSON.stringify(sessions)
-      );
-    } catch {
-      // ignore
+    UserStorageService.writeItemImmediate(
+      UserStorageService.getKey('practice_sessions', userId),
+      JSON.stringify(sessions)
+    );
+  }
+
+  /**
+   * Clears global guest tracking keys (e.g. trial turn counters) during full guest reset.
+   */
+  public static clearGuestGlobalKeys(): void {
+    for (const key of UserStorageService.GUEST_GLOBAL_KEYS) {
+      UserStorageService.removeItemImmediate(key);
     }
   }
 
   /**
    * Cleans all storage for a specific user on account deletion or test reset.
+   * Uses exact enumerated subkeys so user IDs containing '_' never collide.
    */
   public static clearAllUserDataForUser(userId: string): void {
-    if (typeof window === 'undefined' || !window.localStorage || !userId) return;
-    try {
-      const prefix = `tamspeak_`;
-      const suffix = `_${userId}`;
-      const keysToRemove: string[] = [];
-
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const key = window.localStorage.key(i);
-        if (key && key.startsWith(prefix) && key.endsWith(suffix)) {
-          keysToRemove.push(key);
-        }
-      }
-
-      for (const k of keysToRemove) {
-        window.localStorage.removeItem(k);
-      }
-    } catch {
-      // ignore
+    if (!userId || !userId.trim()) return;
+    UserStorageService.cancelPendingWritesForUser(userId);
+    for (const subKey of UserStorageService.KNOWN_USER_SUBKEYS) {
+      UserStorageService.removeItemImmediate(UserStorageService.getKey(subKey, userId));
     }
   }
 }
