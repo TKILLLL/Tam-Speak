@@ -42,7 +42,7 @@ export class IPAPhonetic {
     // Split syllables by dot or hyphen or stress markers
     const syllableTokens = cleaned
       .replace(/[ˈˌ]/g, '.$&')
-      .split('.')
+      .split(/[.-]/)
       .filter((s) => s.length > 0);
 
     const syllables = syllableTokens.length > 0 ? syllableTokens : [cleaned];

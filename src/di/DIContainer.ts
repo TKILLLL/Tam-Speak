@@ -6,7 +6,6 @@ import { SupabaseVocabRepository } from '../infrastructure/repositories/Supabase
 import { DexieLocalAudioRepository } from '../infrastructure/repositories/DexieLocalAudioRepository';
 
 import { ResilientAIGateway } from '../infrastructure/ai/ResilientAIGateway';
-import { getActiveGeminiApiKey } from '../infrastructure/ai/AIService';
 import { UnifiedDictionaryGateway } from '../infrastructure/external/UnifiedDictionaryGateway';
 import { WebCryptoVaultService } from '../infrastructure/security/WebCryptoVaultService';
 import { TokenBucketRateLimiter } from '../infrastructure/security/TokenBucketRateLimiter';
@@ -66,15 +65,8 @@ export class DIContainer {
     this.vocabRepository = new SupabaseVocabRepository(supabase);
     this.localAudioRepository = new DexieLocalAudioRepository();
 
-    // 2. Gateways & AppSec Services (Immediately hydrated with personal or environment key)
-    const initialGeminiKey = getActiveGeminiApiKey();
-
-    this.aiGateway = new ResilientAIGateway({
-      geminiKeys: initialGeminiKey ? [initialGeminiKey] : [],
-    });
-    if (initialGeminiKey) {
-      this.aiGateway.setPersonalKey('gemini', initialGeminiKey);
-    }
+    // 2. Gateways & AppSec Services
+    this.aiGateway = new ResilientAIGateway();
     this.dictionaryGateway = new UnifiedDictionaryGateway();
     this.cryptoService = new WebCryptoVaultService();
     this.rateLimiter = new TokenBucketRateLimiter();
@@ -88,7 +80,8 @@ export class DIContainer {
     this.evaluateSpeechUseCase = new EvaluateSpeechUseCase(
       this.sessionRepository,
       this.userRepository,
-      this.aiGateway
+      this.aiGateway,
+      this.rateLimiter
     );
 
     this.createCustomTopicUseCase = new CreateCustomTopicUseCase(this.topicRepository);
@@ -101,7 +94,7 @@ export class DIContainer {
       this.rateLimiter
     );
 
-    this.upgradeBandScoreUseCase = new UpgradeBandScoreUseCase(this.aiGateway);
+    this.upgradeBandScoreUseCase = new UpgradeBandScoreUseCase(this.aiGateway, this.rateLimiter);
 
     this.spacedRepetitionReviewUseCase = new SpacedRepetitionReviewUseCase(this.vocabRepository);
 

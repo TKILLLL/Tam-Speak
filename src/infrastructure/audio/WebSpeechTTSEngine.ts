@@ -30,9 +30,14 @@ export class WebSpeechTTSEngine {
   private selectedVoice: SpeechSynthesisVoice | null = null;
   private isSpeaking = false;
   private activePersona: string = 'Aoede (US)';
+  private activeUserId: string | null = null;
   private manualPersonaVoiceOverrides: Record<string, string> = {};
   private onVoicesLoadedCallbacks: Array<() => void> = [];
-  private keepAliveTimer: any = null;
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private chunkWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private speechGeneration = 0;
+  private voicesListenerAttached = false;
+  private inMemorySpeechRates = new Map<string, number>();
   private activeSpeech: { text: string; options?: Parameters<WebSpeechTTSEngine['speak']>[1] } | null = null;
 
   constructor() {
@@ -45,21 +50,51 @@ export class WebSpeechTTSEngine {
   }
 
   public loadSavedVoiceOverrides(userId?: string | null): void {
+    if (userId !== undefined) {
+      this.activeUserId = userId ?? null;
+    }
     this.manualPersonaVoiceOverrides = UserStorageService.getUserVoiceOverrides(userId);
   }
 
   public resetOverrides(): void {
     this.manualPersonaVoiceOverrides = {};
+    this.activeUserId = null;
+    this.inMemorySpeechRates.clear();
+  }
+
+  private isSafariBrowser(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent;
+    return /Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|CriOS|FxiOS|Android/i.test(ua);
+  }
+
+  private clearChunkWatchdog(): void {
+    if (this.chunkWatchdogTimer) {
+      clearTimeout(this.chunkWatchdogTimer);
+      this.chunkWatchdogTimer = null;
+    }
   }
 
   private startKeepAlive(): void {
     this.stopKeepAlive();
+    // Safari WebKit freezes or stutters when pause()/resume() is called mid-utterance
+    if (this.isSafariBrowser()) return;
+
+    let idleTicks = 0;
     this.keepAliveTimer = setInterval(() => {
-      if (typeof window !== 'undefined' && window.speechSynthesis && window.speechSynthesis.speaking) {
+      if (!this.isSpeaking || typeof window === 'undefined' || !window.speechSynthesis) {
+        this.stopKeepAlive();
+        return;
+      }
+      if (window.speechSynthesis.speaking) {
+        idleTicks = 0;
         window.speechSynthesis.pause();
         window.speechSynthesis.resume();
       } else {
-        this.stopKeepAlive();
+        idleTicks += 1;
+        if (idleTicks >= 3) {
+          this.stopKeepAlive();
+        }
       }
     }, 7000);
   }
@@ -101,8 +136,14 @@ export class WebSpeechTTSEngine {
     };
 
     populate();
-    if (window.speechSynthesis.onvoiceschanged !== undefined) {
-      window.speechSynthesis.onvoiceschanged = populate;
+    if (!this.voicesListenerAttached) {
+      if (typeof window.speechSynthesis.addEventListener === 'function') {
+        window.speechSynthesis.addEventListener('voiceschanged', populate);
+        this.voicesListenerAttached = true;
+      } else if (window.speechSynthesis.onvoiceschanged !== undefined) {
+        window.speechSynthesis.onvoiceschanged = populate;
+        this.voicesListenerAttached = true;
+      }
     }
   }
 
@@ -272,9 +313,13 @@ export class WebSpeechTTSEngine {
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
       // Strip HTML tags
       .replace(/<[^>]+>/g, '')
-      // Strip phonetic transcriptions inside slashes or brackets
-      .replace(/\/[^/\n]{2,30}\//g, '')
-      .replace(/\[[^\]\n]{2,30}\]/g, '')
+      // Strip phonetic transcriptions inside slashes or brackets only when IPA symbols are present
+      .replace(/(?<![\p{L}\p{N}])\/[^/\n]{1,30}\/(?![\p{L}\p{N}])/gu, (match) =>
+        /[ˈˌːəæɑɒɔɪʊʌɜθðʃʒŋɾʔɡ]/.test(match) ? '' : match
+      )
+      .replace(/\[[^\]\n]{1,30}\]/g, (match) =>
+        /[ˈˌːəæɑɒɔɪʊʌɜθðʃʒŋɾʔɡ]/.test(match) ? '' : match
+      )
       // Strip Markdown bullet points at line starts
       .replace(/^\s*[-*•+]\s+/gm, '')
       // Strip leftover formatting symbols
@@ -290,6 +335,7 @@ export class WebSpeechTTSEngine {
       rate?: number;
       pitch?: number;
       voice?: SpeechSynthesisVoice;
+      userId?: string | null;
       onStart?: () => void;
       onEnd?: () => void;
       onError?: (err: Error) => void;
@@ -301,6 +347,7 @@ export class WebSpeechTTSEngine {
     }
 
     this.stop();
+    const generation = ++this.speechGeneration;
 
     const cleanText = WebSpeechTTSEngine.cleanTextForTTS(text);
     if (!cleanText) {
@@ -318,7 +365,8 @@ export class WebSpeechTTSEngine {
     const personaConfig = this.getPersonaConfig(this.activePersona);
     const chosenVoice = options?.voice || this.selectedVoice || personaConfig.actualVoice;
     const chosenPitch = options?.pitch ?? personaConfig.pitch;
-    const savedRate = SettingsStore.getSpeechRate();
+    const effectiveUserId = options?.userId !== undefined ? options.userId : this.activeUserId;
+    const savedRate = this.getSpeechRate(effectiveUserId);
     const chosenRate = Math.min(2, Math.max(0.1, (options?.rate ?? personaConfig.rate) * savedRate));
     this.activeSpeech = { text, options };
 
@@ -327,11 +375,19 @@ export class WebSpeechTTSEngine {
     this.startKeepAlive();
     options?.onStart?.();
 
+    const finishSuccess = () => {
+      if (generation !== this.speechGeneration) return;
+      this.clearChunkWatchdog();
+      this.isSpeaking = false;
+      this.activeSpeech = null;
+      this.stopKeepAlive();
+      options?.onEnd?.();
+    };
+
     const speakNextChunk = () => {
+      if (generation !== this.speechGeneration) return;
       if (!this.isSpeaking || chunkIndex >= chunks.length) {
-        this.isSpeaking = false;
-        this.stopKeepAlive();
-        options?.onEnd?.();
+        finishSuccess();
         return;
       }
 
@@ -343,13 +399,29 @@ export class WebSpeechTTSEngine {
       utterance.pitch = chosenPitch;
       utterance.rate = chosenRate;
 
+      // Safety watchdog in case browser drops onend/onerror silently
+      this.clearChunkWatchdog();
+      const timeoutMs = Math.max(15_000, Math.min(60_000, Math.round((chunkText.length * 250) / chosenRate)));
+      this.chunkWatchdogTimer = setTimeout(() => {
+        if (generation !== this.speechGeneration) return;
+        speakNextChunk();
+      }, timeoutMs);
+
       utterance.onend = () => {
+        if (generation !== this.speechGeneration) return;
+        this.clearChunkWatchdog();
         speakNextChunk();
       };
 
       utterance.onerror = (e) => {
+        if (generation !== this.speechGeneration) return;
+        this.clearChunkWatchdog();
         this.isSpeaking = false;
+        this.activeSpeech = null;
         this.stopKeepAlive();
+        if (e.error === 'interrupted' || e.error === 'canceled') {
+          return;
+        }
         options?.onError?.(new Error(`TTS Error: ${e.error}`));
       };
 
@@ -363,28 +435,42 @@ export class WebSpeechTTSEngine {
   }
 
   public stop(): void {
+    this.speechGeneration += 1;
+    this.clearChunkWatchdog();
     this.stopKeepAlive();
+    this.isSpeaking = false;
+    this.activeSpeech = null;
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       window.speechSynthesis.cancel();
-      this.isSpeaking = false;
-      this.activeSpeech = null;
     }
   }
 
   /** Change the shared learner speed and replay the active utterance immediately. */
   public setSpeechRate(rate: number, userId?: string | null): number {
+    const effectiveUserId = userId !== undefined ? userId : this.activeUserId;
+    if (userId !== undefined) {
+      this.activeUserId = userId ?? null;
+    }
     const next = SettingsStore.clampSpeechRate(rate);
-    SettingsStore.setSpeechRate(next, userId);
+    const cacheKey = effectiveUserId && effectiveUserId.trim().length > 0 ? effectiveUserId.trim() : 'guest';
+    this.inMemorySpeechRates.set(cacheKey, next);
+    SettingsStore.setSpeechRate(next, effectiveUserId);
     const active = this.activeSpeech;
     if (active && this.isSpeaking) {
       this.stop();
-      this.speak(active.text, active.options);
+      this.speak(active.text, { ...active.options, userId: effectiveUserId });
     }
     return next;
   }
 
   public getSpeechRate(userId?: string | null): number {
-    return SettingsStore.getSpeechRate(userId);
+    const effectiveUserId = userId !== undefined ? userId : this.activeUserId;
+    const cacheKey = effectiveUserId && effectiveUserId.trim().length > 0 ? effectiveUserId.trim() : 'guest';
+    const inMemory = this.inMemorySpeechRates.get(cacheKey);
+    if (inMemory !== undefined) {
+      return inMemory;
+    }
+    return SettingsStore.getSpeechRate(effectiveUserId);
   }
 
   public isCurrentlySpeaking(): boolean {

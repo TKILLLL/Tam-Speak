@@ -3,7 +3,9 @@ import { IUserRepository } from '../../domain/interfaces/IUserRepository';
 import { IAIGateway } from '../../domain/interfaces/IAIGateway';
 import { PracticeSessionDTO } from '../dtos';
 import { SpeechMetrics } from '../../domain/value-objects/SpeechMetrics';
-import { DialogueTurn, PracticeSession } from '../../domain/entities/PracticeSession';
+import { DialogueTurn, InvalidSessionStateError, PracticeSession } from '../../domain/entities/PracticeSession';
+import { UnauthorizedAccessError } from '../../domain/errors/DomainErrors';
+import { TokenBucketRateLimiter } from '../../infrastructure/security/TokenBucketRateLimiter';
 
 export interface EvaluateSpeechRequest {
   sessionId: string;
@@ -13,6 +15,7 @@ export interface EvaluateSpeechRequest {
   hesitationCount: number;
   silenceDurations: number[];
   contextTitle: string;
+  topicId?: string | null;
   targetLevel?: 'a2' | 'b1' | 'b2' | 'c1' | 'c2';
   dialogue?: readonly DialogueTurn[];
 }
@@ -20,27 +23,31 @@ export interface EvaluateSpeechRequest {
 /**
  * EvaluateSpeechUseCase
  * Orchestrates:
- * 1. Client-side SpeechMetrics ingestion (0-Token)
- * 2. Multi-tier AI Gateway evaluation for IELTS 4-criteria
- * 3. Official IELTS composite overall score computation
- * 4. User streak and practice time update
- * 5. Repository persistence
+ * 1. Rate limiting check & ownership validation
+ * 2. Client-side SpeechMetrics ingestion (0-Token)
+ * 3. Multi-tier AI Gateway evaluation for IELTS 4-criteria
+ * 4. Official IELTS composite overall score computation
+ * 5. User streak and practice time update
+ * 6. Repository persistence
  */
 export class EvaluateSpeechUseCase {
   constructor(
     private readonly sessionRepository: ISessionRepository,
     private readonly userRepository: IUserRepository,
-    private readonly aiGateway: IAIGateway
+    private readonly aiGateway: IAIGateway,
+    private readonly rateLimiter?: TokenBucketRateLimiter
   ) {}
 
   public async execute(request: EvaluateSpeechRequest): Promise<PracticeSessionDTO> {
+    this.rateLimiter?.checkAndConsumeRequest(request.userId);
+
     let session = await this.sessionRepository.findById(request.sessionId);
     if (!session) {
       session = PracticeSession.create({
         id: request.sessionId,
         userId: request.userId,
         mode: 'ielts_part1',
-        topicId: 'default-topic',
+        topicId: request.topicId !== undefined ? request.topicId : 'default-topic',
       });
       session.startRecording();
       try {
@@ -48,12 +55,28 @@ export class EvaluateSpeechUseCase {
       } catch (err) {
         console.warn('Session save notice:', err);
       }
+    } else if (session.userId !== request.userId) {
+      throw new UnauthorizedAccessError(`PracticeSession:${request.sessionId}`);
     }
 
-    // Ingest dialogue turns passed from the active session
-    if (request.dialogue && request.dialogue.length > 0) {
+    if (session.status === 'completed' || session.status === 'abandoned') {
+      throw new InvalidSessionStateError(
+        `Cannot evaluate session in "${session.status}" status.`
+      );
+    }
+
+    // Ingest dialogue turns passed from the active session (only while recording/created)
+    if (
+      (session.status === 'created' || session.status === 'recording') &&
+      request.dialogue &&
+      request.dialogue.length > 0
+    ) {
       for (const turn of request.dialogue) {
-        if (!session.transcriptDialogue.some((t) => t.id === turn.id)) {
+        if (
+          turn.text &&
+          turn.text.trim().length > 0 &&
+          !session.transcriptDialogue.some((t) => t.id === turn.id)
+        ) {
           session.appendDialogueTurn(turn);
         }
       }
@@ -67,7 +90,9 @@ export class EvaluateSpeechUseCase {
       totalDurationSeconds: request.durationSeconds,
     });
 
-    session.completeRecording(request.durationSeconds, speechMetrics);
+    if (session.status === 'created' || session.status === 'recording') {
+      session.completeRecording(request.durationSeconds, speechMetrics);
+    }
 
     // 2. Call AI Gateway for 4-criterion IELTS evaluation
     const dialogueToEvaluate =

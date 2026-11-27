@@ -134,22 +134,51 @@ export class User {
     this._updatedAt = new Date();
   }
 
+  private static toLocalDateString(date: Date): string {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  private static parseDateStringToUtcDayNumber(dateStr: string): number | null {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const utcMs = Date.UTC(year, month - 1, day);
+    const check = new Date(utcMs);
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return Math.floor(utcMs / (1000 * 60 * 60 * 24));
+  }
+
   /**
    * Domain business logic for recording practice activity and updating streak.
-   * Compares the date of practice against lastPracticeDate (YYYY-MM-DD format):
+   * Compares the local calendar date of practice against lastPracticeDate (YYYY-MM-DD format):
+   * - Out-of-order past day: duration added, streak and lastPracticeDate preserved.
    * - Same day: streak unchanged, duration added.
    * - Next consecutive calendar day: streak incremented (+1).
    * - Missed one or more calendar days: streak reset to 1.
    */
   public recordPracticeSession(durationSeconds: number, sessionDate: Date = new Date()): void {
-    if (durationSeconds < 0) {
-      throw new InvalidUserError('Practice duration cannot be negative.');
+    if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds < 0) {
+      throw new InvalidUserError('Practice duration must be a finite non-negative number.');
+    }
+    if (!(sessionDate instanceof Date) || Number.isNaN(sessionDate.getTime())) {
+      throw new InvalidUserError('Session date must be a valid Date.');
     }
 
     const minutesPracticed = Math.round(durationSeconds / 60);
     this._totalPracticeMinutes += minutesPracticed;
 
-    const sessionDateString = sessionDate.toISOString().split('T')[0];
+    const sessionDateString = User.toLocalDateString(sessionDate);
 
     if (!this._lastPracticeDate) {
       this._streakDays = 1;
@@ -157,19 +186,26 @@ export class User {
     } else if (this._lastPracticeDate === sessionDateString) {
       // Already practiced today, keep streak
     } else {
-      const lastDate = new Date(this._lastPracticeDate);
-      const currentDate = new Date(sessionDateString);
-      const diffTime = Math.abs(currentDate.getTime() - lastDate.getTime());
-      const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
+      const lastDayNum = User.parseDateStringToUtcDayNumber(this._lastPracticeDate);
+      const currentDayNum = User.parseDateStringToUtcDayNumber(sessionDateString);
 
-      if (diffDays === 1) {
-        // Consecutive day
-        this._streakDays += 1;
-      } else {
-        // Gap > 1 day, reset streak
+      if (lastDayNum === null || currentDayNum === null) {
         this._streakDays = 1;
+        this._lastPracticeDate = sessionDateString;
+      } else {
+        const diffDays = currentDayNum - lastDayNum;
+        if (diffDays < 0) {
+          // Out-of-order past session: keep current streak & latest practice date intact
+        } else if (diffDays === 1) {
+          // Consecutive day
+          this._streakDays += 1;
+          this._lastPracticeDate = sessionDateString;
+        } else if (diffDays > 1) {
+          // Gap > 1 day, reset streak
+          this._streakDays = 1;
+          this._lastPracticeDate = sessionDateString;
+        }
       }
-      this._lastPracticeDate = sessionDateString;
     }
 
     this._updatedAt = new Date();

@@ -36,28 +36,36 @@ export class SpeechMetrics {
   }): SpeechMetrics {
     const { wpm, hesitationCount, silenceDurations, totalDurationSeconds } = params;
 
-    if (wpm < 0 || wpm > 400) {
+    if (typeof wpm !== 'number' || !Number.isFinite(wpm) || wpm < 0 || wpm > 400) {
       throw new InvalidSpeechMetricsError(
-        `WPM (${wpm}) is invalid. Words per minute must be between 0 and 400.`
+        `WPM (${wpm}) is invalid. Words per minute must be a finite number between 0 and 400.`
       );
     }
 
-    if (hesitationCount < 0 || !Number.isInteger(hesitationCount)) {
+    if (typeof hesitationCount !== 'number' || hesitationCount < 0 || !Number.isInteger(hesitationCount)) {
       throw new InvalidSpeechMetricsError(
         `Hesitation count (${hesitationCount}) must be a non-negative integer.`
       );
     }
 
-    if (totalDurationSeconds < 0) {
+    if (
+      typeof totalDurationSeconds !== 'number' ||
+      !Number.isFinite(totalDurationSeconds) ||
+      totalDurationSeconds < 0
+    ) {
       throw new InvalidSpeechMetricsError(
-        `Total duration (${totalDurationSeconds}s) cannot be negative.`
+        `Total duration (${totalDurationSeconds}s) must be a finite non-negative number.`
       );
     }
 
+    if (!Array.isArray(silenceDurations)) {
+      throw new InvalidSpeechMetricsError('Silence durations must be an array.');
+    }
+
     for (const duration of silenceDurations) {
-      if (duration < 0.8) {
+      if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0.8) {
         throw new InvalidSpeechMetricsError(
-          `Silence duration ${duration}s is invalid. Hesitation intervals are defined as pauses >= 0.8s.`
+          `Silence duration ${duration}s is invalid. Hesitation intervals must be finite pauses >= 0.8s.`
         );
       }
     }

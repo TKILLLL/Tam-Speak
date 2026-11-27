@@ -55,13 +55,32 @@ interface SpeechRecognitionConstructor {
 export class WebSpeechSTTEngine {
   private recognition: ISpeechRecognition | null = null;
   private isListening = false;
+  private committedTranscript = '';
   private finalTranscript = '';
   private interimTranscript = '';
+  private activeCustomWords: string[] = [];
   private onTranscriptUpdateCallback?: (finalText: string, interimText: string) => void;
   private onErrorCallback?: (error: string) => void;
 
+  private static readonly FATAL_ERRORS = new Set([
+    'not-allowed',
+    'service-not-allowed',
+    'audio-capture',
+    'aborted',
+  ]);
+
   constructor() {
     this.initRecognition();
+  }
+
+  private normalize(text: string): string {
+    return this.activeCustomWords.length > 0
+      ? VietnameseEntityPhoneticNormalizer.normalizeWithCustomVocabulary(text, this.activeCustomWords)
+      : VietnameseEntityPhoneticNormalizer.normalizeTranscript(text);
+  }
+
+  public setCustomVocabulary(words: string[]): void {
+    this.activeCustomWords = words.filter((w) => typeof w === 'string' && w.trim().length > 0);
   }
 
   private initRecognition(): void {
@@ -81,6 +100,8 @@ export class WebSpeechSTTEngine {
     this.recognition.lang = 'en-US';
 
     this.recognition.onresult = (event: SpeechRecognitionEvent) => {
+      if (!this.isListening) return;
+
       let accumulatedFinal = '';
       let interim = '';
 
@@ -96,8 +117,11 @@ export class WebSpeechSTTEngine {
         }
       }
 
-      this.finalTranscript = VietnameseEntityPhoneticNormalizer.normalizeTranscript(accumulatedFinal.trim());
-      this.interimTranscript = VietnameseEntityPhoneticNormalizer.normalizeTranscript(interim.trim());
+      const combinedFinal = [this.committedTranscript, accumulatedFinal.trim()]
+        .filter(Boolean)
+        .join(' ');
+      this.finalTranscript = this.normalize(combinedFinal);
+      this.interimTranscript = this.normalize(interim.trim());
       if (this.onTranscriptUpdateCallback) {
         this.onTranscriptUpdateCallback(this.finalTranscript, this.interimTranscript);
       }
@@ -107,6 +131,9 @@ export class WebSpeechSTTEngine {
       if (event.error === 'no-speech') {
         return; // Ignore normal silence timeouts
       }
+      if (WebSpeechSTTEngine.FATAL_ERRORS.has(event.error)) {
+        this.isListening = false;
+      }
       if (this.onErrorCallback) {
         this.onErrorCallback(event.error);
       }
@@ -115,10 +142,16 @@ export class WebSpeechSTTEngine {
     this.recognition.onend = () => {
       // Auto-restart if user has not explicitly stopped listening
       if (this.isListening && this.recognition) {
+        this.committedTranscript = [this.finalTranscript, this.interimTranscript]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        this.finalTranscript = this.committedTranscript;
+        this.interimTranscript = '';
         try {
           this.recognition.start();
         } catch {
-          // Ignore restart conflicts
+          this.isListening = false;
         }
       }
     };
@@ -131,12 +164,18 @@ export class WebSpeechSTTEngine {
   public start(callbacks: {
     onUpdate: (finalText: string, interimText: string) => void;
     onError?: (error: string) => void;
+    customWords?: string[];
   }): void {
     if (!this.recognition) {
       callbacks.onError?.('Speech recognition is not supported in this browser.');
       return;
     }
 
+    if (callbacks.customWords) {
+      this.setCustomVocabulary(callbacks.customWords);
+    }
+
+    this.committedTranscript = '';
     this.finalTranscript = '';
     this.interimTranscript = '';
     this.onTranscriptUpdateCallback = callbacks.onUpdate;
@@ -152,6 +191,15 @@ export class WebSpeechSTTEngine {
 
   public stop(): string {
     this.isListening = false;
+    const completeText = this.normalize(
+      [this.finalTranscript, this.interimTranscript].filter(Boolean).join(' ').trim()
+    );
+    this.onTranscriptUpdateCallback = undefined;
+    this.onErrorCallback = undefined;
+    this.committedTranscript = '';
+    this.finalTranscript = '';
+    this.interimTranscript = '';
+
     if (this.recognition) {
       try {
         this.recognition.stop();
@@ -159,14 +207,17 @@ export class WebSpeechSTTEngine {
         // Safe ignore
       }
     }
-    const completeText = VietnameseEntityPhoneticNormalizer.normalizeTranscript(
-      `${this.finalTranscript} ${this.interimTranscript}`.trim()
-    );
     return completeText;
   }
 
   public abort(): void {
     this.isListening = false;
+    this.onTranscriptUpdateCallback = undefined;
+    this.onErrorCallback = undefined;
+    this.committedTranscript = '';
+    this.finalTranscript = '';
+    this.interimTranscript = '';
+
     if (this.recognition) {
       try {
         this.recognition.abort();

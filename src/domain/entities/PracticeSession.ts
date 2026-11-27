@@ -203,8 +203,8 @@ export class PracticeSession {
         `Cannot complete recording from status "${this._status}".`
       );
     }
-    if (durationSeconds < 0) {
-      throw new InvalidSessionStateError('Session duration cannot be negative.');
+    if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds < 0) {
+      throw new InvalidSessionStateError('Session duration must be a finite non-negative number.');
     }
 
     this._durationSeconds = durationSeconds;

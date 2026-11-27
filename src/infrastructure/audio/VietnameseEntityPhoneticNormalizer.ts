@@ -6,22 +6,22 @@
 
 const VIETNAMESE_PHONETIC_REPLACEMENTS: Array<{ regex: RegExp; replacement: string }> = [
   // --- Foods & Beverages ---
-  { regex: /\b(ban\s*me|bun\s*me|pan\s*me|bang\s*me|barney|bind\s*me|bun\s*mi|ban\s*my)\b/gi, replacement: 'banh mi' },
+  { regex: /\b(banh\s*me|bun\s*me|pan\s*me|bang\s*me|bun\s*mi|ban\s*my)\b/gi, replacement: 'banh mi' },
   { regex: /\b(pho|fur|foe)\s+(bo|ga|tai|nam|bo\s*vien)\b/gi, replacement: 'pho $2' },
   { regex: /\b(a\s+bowl\s+of\s+)(fur|foe|fa)\b/gi, replacement: '$1pho' },
   { regex: /\b(eat|enjoy|order|traditional)\s+(fur|foe)\b/gi, replacement: '$1 pho' },
   { regex: /\b(boon\s*cha|poon\s*cha|bun\s*ja)\b/gi, replacement: 'bun cha' },
   { regex: /\b(boon\s*bo|bun\s*bowl)\s+hue\b/gi, replacement: 'bun bo Hue' },
-  { regex: /\b(cafe\s+so\s+the|coffee\s+sweater|coffee\s+soda)\b/gi, replacement: 'ca phe sua da' },
-  { regex: /\b(vietnamese\s+iced\s+coffee)\b/gi, replacement: 'ca phe sua da (Vietnamese iced coffee)' },
+  { regex: /\b(coffee\s+sweater|coffee\s+soda)\b/gi, replacement: 'ca phe sua da' },
+  { regex: /\b(vietnamese\s+iced\s+coffee)\b(?!\s*\))/gi, replacement: 'ca phe sua da (Vietnamese iced coffee)' },
   { regex: /\b(ow\s*die|out\s*die|al\s*die|ao\s*dye)\b/gi, replacement: 'ao dai' },
   { regex: /\b(ban\s*chung|chung\s*cake)\b/gi, replacement: 'banh chung' },
   { regex: /\b(ban\s*xeo|crispy\s*pancake)\b/gi, replacement: 'banh xeo' },
 
   // --- Southern & Southeast Regions ---
-  { regex: /\b(done\s*i|donai|dong\s*night|dung\s*nai|do\s*nay|dong\s*nye)\b/gi, replacement: 'Dong Nai' },
+  { regex: /\b(donai|dong\s*night|dung\s*nai|dong\s*nye)\b/gi, replacement: 'Dong Nai' },
   { regex: /\b(hoshimin|ho\s*chi\s*mean|ho\s*chi\s*ming)\b/gi, replacement: 'Ho Chi Minh' },
-  { regex: /\b(sai\s*gon|psycho)\s*(city)?\b/gi, replacement: 'Saigon' },
+  { regex: /\b(sai\s*gon)\s*(city)?\b/gi, replacement: 'Saigon' },
   { regex: /\b(been\s*tre|ben\s*tray)\b/gi, replacement: 'Ben Tre' },
   { regex: /\b(bin\s*duong|been\s*young)\b/gi, replacement: 'Binh Duong' },
   { regex: /\b(vung\s*tau|vung\s*tao)\b/gi, replacement: 'Vung Tau' },
@@ -33,10 +33,10 @@ const VIETNAMESE_PHONETIC_REPLACEMENTS: Array<{ regex: RegExp; replacement: stri
   { regex: /\b(foo\s*quoc|phu\s*cock|phu\s*kwork)\b/gi, replacement: 'Phu Quoc' },
 
   // --- Central & Highlands ---
-  { regex: /\b(the\s*nang|the\s*nun|da\s*nan)\b/gi, replacement: 'Da Nang' },
+  { regex: /\b(the\s*nang|da\s*nan)\b/gi, replacement: 'Da Nang' },
   { regex: /\b(hoy\s*an|hoy\s*on)\b/gi, replacement: 'Hoi An' },
   { regex: /\b(hue\s+city|way\s+city)\b/gi, replacement: 'Hue city' },
-  { regex: /\b(na\s*trang|ya\s*trang|natural\s*beach)\b/gi, replacement: 'Nha Trang' },
+  { regex: /\b(na\s*trang|ya\s*trang)\b/gi, replacement: 'Nha Trang' },
   { regex: /\b(da\s*lat|the\s*lat)\b/gi, replacement: 'Da Lat' },
   { regex: /\b(phan\s*thiet|fun\s*thiet)\b/gi, replacement: 'Phan Thiet' },
   { regex: /\b(binh\s*thuan|been\s*tuan)\b/gi, replacement: 'Binh Thuan' },
@@ -44,7 +44,7 @@ const VIETNAMESE_PHONETIC_REPLACEMENTS: Array<{ regex: RegExp; replacement: stri
   { regex: /\b(dak\s*lak|dark\s*lak)\b/gi, replacement: 'Dak Lak' },
 
   // --- Northern Region ---
-  { regex: /\b(ha\s*noy|ha\s*no\b)/gi, replacement: 'Hanoi' },
+  { regex: /\b(ha\s*noy|ha\s*no)\b/gi, replacement: 'Hanoi' },
   { regex: /\b(ha\s*long\s*bay|halon\s*bay)\b/gi, replacement: 'Ha Long Bay' },
   { regex: /\b(hi\s*fong|high\s*fong)\b/gi, replacement: 'Hai Phong' },
   { regex: /\b(sa\s*pa|sah\s*pah)\b/gi, replacement: 'Sapa' },
@@ -82,9 +82,17 @@ export class VietnameseEntityPhoneticNormalizer {
 
   public static normalizeWithCustomVocabulary(rawTranscript: string, customWords: string[] = []): string {
     let result = this.normalizeTranscript(rawTranscript);
-    for (const word of customWords.filter(Boolean)) {
-      const compact = word.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (compact) result = result.replace(new RegExp(`\\b${compact}\\b`, 'gi'), word.trim());
+    if (!result || result.trim().length === 0) {
+      return result;
+    }
+    for (const rawWord of customWords) {
+      const trimmed = typeof rawWord === 'string' ? rawWord.trim() : '';
+      if (!trimmed) continue;
+      const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      result = result.replace(
+        new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu'),
+        trimmed
+      );
     }
     return result;
   }

@@ -61,13 +61,29 @@ export class VocabularyItem {
     this._definitionEn = props.definitionEn;
     this._definitionVi = props.definitionVi;
     this._exampleSentence = props.exampleSentence;
-    this._collocations = new Set(props.collocations.map((c) => c.trim().toLowerCase()));
-    this._synonyms = new Set(props.synonyms.map((s) => s.trim().toLowerCase()));
+    this._collocations = new Set(
+      props.collocations.map((c) => c.trim().toLowerCase()).filter(Boolean)
+    );
+    this._synonyms = new Set(
+      props.synonyms.map((s) => s.trim().toLowerCase()).filter(Boolean)
+    );
     this._masteryLevel = props.masteryLevel;
     this._nextReviewDate = props.nextReviewDate;
     this._lastReviewedAt = props.lastReviewedAt;
     this._createdAt = props.createdAt;
     this._updatedAt = props.updatedAt;
+  }
+
+  private static toLocalDateString(date: Date): string {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  private static addCalendarDays(date: Date, days: number): string {
+    const next = new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+    return VocabularyItem.toLocalDateString(next);
   }
 
   public static create(params: {
@@ -99,7 +115,7 @@ export class VocabularyItem {
     }
 
     const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const todayStr = VocabularyItem.toLocalDateString(now);
 
     return new VocabularyItem({
       id: params.id,
@@ -149,8 +165,7 @@ export class VocabularyItem {
     this._lastReviewedAt = reviewDate;
 
     const intervalDays = VocabularyItem.REVIEW_INTERVALS_DAYS[this._masteryLevel] ?? 1;
-    const nextDate = new Date(reviewDate.getTime() + intervalDays * 24 * 60 * 60 * 1000);
-    this._nextReviewDate = nextDate.toISOString().split('T')[0];
+    this._nextReviewDate = VocabularyItem.addCalendarDays(reviewDate, intervalDays);
     this._updatedAt = new Date();
   }
 
@@ -161,13 +176,12 @@ export class VocabularyItem {
     this._masteryLevel = 1;
     this._lastReviewedAt = reviewDate;
 
-    const nextDate = new Date(reviewDate.getTime() + 1 * 24 * 60 * 60 * 1000);
-    this._nextReviewDate = nextDate.toISOString().split('T')[0];
+    this._nextReviewDate = VocabularyItem.addCalendarDays(reviewDate, 1);
     this._updatedAt = new Date();
   }
 
   public isDueForReview(currentDate: Date = new Date()): boolean {
-    const todayStr = currentDate.toISOString().split('T')[0];
+    const todayStr = VocabularyItem.toLocalDateString(currentDate);
     return this._nextReviewDate <= todayStr;
   }
 

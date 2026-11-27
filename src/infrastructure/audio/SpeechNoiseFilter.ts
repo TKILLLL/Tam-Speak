@@ -45,8 +45,11 @@ const JUNK_FILLER_WORDS = new Set([
   'ừ',
   'ờ',
   'dạ',
-  'ha',
 ]);
+
+function stripEdgePunctuation(token: string): string {
+  return token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+}
 
 const ALLOWED_SINGLE_WORD_COMMANDS = new Set([
   'yes',
@@ -101,13 +104,13 @@ export class SpeechNoiseFilter {
     }
 
     // Strip edge punctuation to inspect words
-    const stripped = cleaned.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    const stripped = stripEdgePunctuation(cleaned.toLowerCase());
     if (!stripped) {
       return { isValid: false, cleanedText: '', reason: 'punctuation_only' };
     }
 
-    // Split words
-    const words = stripped.split(/\s+/).filter(Boolean);
+    // Split words and strip per-word attached punctuation (e.g., "uh, um.")
+    const words = stripped.split(/\s+/).map(stripEdgePunctuation).filter(Boolean);
 
     if (words.length === 0) {
       return { isValid: false, cleanedText: '', reason: 'no_words' };
@@ -148,9 +151,18 @@ export class SpeechNoiseFilter {
   public static hasSubstantialSpeechForVad(rawTranscript: string): boolean {
     const cleaned = rawTranscript.trim();
     if (cleaned.length < 5) return false;
-    const words = cleaned.toLowerCase().split(/\s+/).filter(Boolean);
+    const words = cleaned
+      .toLowerCase()
+      .split(/\s+/)
+      .map(stripEdgePunctuation)
+      .filter(Boolean);
+    if (words.length === 0) return false;
+
+    const meaningfulWords = words.filter((w) => !JUNK_FILLER_WORDS.has(w));
+    if (meaningfulWords.length === 0) return false;
+
     if (words.length < 2) {
-      return words.length === 1 && words[0].length >= 4 && !JUNK_FILLER_WORDS.has(words[0]);
+      return meaningfulWords[0]!.length >= 4;
     }
     return true;
   }

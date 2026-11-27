@@ -26,7 +26,8 @@ export class SharedAudioContext {
       }
     }
 
-    if (SharedAudioContext.instance && SharedAudioContext.instance.state === 'suspended') {
+    const state = SharedAudioContext.instance?.state as string | undefined;
+    if (SharedAudioContext.instance && (state === 'suspended' || state === 'interrupted')) {
       SharedAudioContext.instance.resume().catch(() => {});
     }
 
@@ -54,11 +55,24 @@ export class SharedAudioContext {
 
   public static async unlock(): Promise<void> {
     const context = SharedAudioContext.getContext();
-    if (context?.state === 'suspended') await context.resume().catch(() => undefined);
-    if (typeof window !== 'undefined' && window.speechSynthesis) {
-      const utterance = new SpeechSynthesisUtterance('');
-      utterance.volume = 0;
-      window.speechSynthesis.speak(utterance);
+    const state = context?.state as string | undefined;
+    if (context && (state === 'suspended' || state === 'interrupted')) {
+      await context.resume().catch(() => undefined);
+    }
+    if (
+      typeof window !== 'undefined' &&
+      window.speechSynthesis &&
+      typeof SpeechSynthesisUtterance !== 'undefined' &&
+      !window.speechSynthesis.speaking &&
+      !window.speechSynthesis.pending
+    ) {
+      try {
+        const utterance = new SpeechSynthesisUtterance('');
+        utterance.volume = 0;
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        // Safe ignore in restricted/headless environments
+      }
     }
   }
 

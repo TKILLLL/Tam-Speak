@@ -197,4 +197,119 @@ user.recordPracticeSession(600, new Date('2026-10-26T10:00:00Z'));
 assert(user.streakDays === 2, 'Consecutive day streak is 2');
 assert(user.totalPracticeMinutes === 15, 'Total minutes aggregated (5 + 10 = 15)');
 
+// Regression checks for Phase 2 domain invariant fixes
+console.log('Testing domain regression invariants (NaN/Infinity, out-of-order streak, empty sets)...');
+
+// BandScore off-step and non-finite checks
+for (const invalidScore of [6.04, 6.96, NaN, Infinity, -Infinity]) {
+  let caught = false;
+  try {
+    BandScore.create(invalidScore);
+  } catch (e) {
+    if (e instanceof InvalidBandScoreError) caught = true;
+  }
+  assert(caught, `BandScore.create(${invalidScore}) rejected`);
+}
+
+let rawAvgInfCaught = false;
+try {
+  BandScore.fromRawAverage(Infinity);
+} catch (e) {
+  if (e instanceof InvalidBandScoreError) rawAvgInfCaught = true;
+}
+assert(rawAvgInfCaught, 'BandScore.fromRawAverage(Infinity) rejected');
+
+// SpeechMetrics NaN/Infinity checks
+for (const badParams of [
+  { wpm: NaN, hesitationCount: 0, silenceDurations: [], totalDurationSeconds: 10 },
+  { wpm: 120, hesitationCount: 0, silenceDurations: [], totalDurationSeconds: NaN },
+  { wpm: 120, hesitationCount: 1, silenceDurations: [NaN], totalDurationSeconds: 10 },
+]) {
+  let caught = false;
+  try {
+    SpeechMetrics.create(badParams);
+  } catch (e) {
+    if (e instanceof InvalidSpeechMetricsError) caught = true;
+  }
+  assert(caught, 'SpeechMetrics.create rejected non-finite input');
+}
+
+// IPAPhonetic hyphenated syllable splitting
+const hyphenIpa = IPAPhonetic.create('/ˈmʌð-ər/');
+assert(hyphenIpa.getSyllableCount() === 2, `IPAPhonetic splits hyphenated syllables (got ${hyphenIpa.getSyllableCount()})`);
+
+// CustomTopic & VocabularyItem blank entry filtering + 50-keyword cap
+const cleanTopic = CustomTopic.create({
+  id: 'top-clean',
+  userId: 'user-456',
+  title: 'Clean Topic',
+  description: 'Testing keyword cleanup and limits.',
+  contextPrompt: '',
+  aiRole: 'Coach',
+  userRole: 'Learner',
+  targetKeywords: ['  ', '', 'fluency', 'Fluency'],
+});
+assert(cleanTopic.targetKeywords.length === 1 && cleanTopic.targetKeywords[0] === 'fluency', 'CustomTopic filtered empty keywords');
+
+let keywordCapCaught = false;
+try {
+  CustomTopic.create({
+    id: 'top-cap',
+    userId: 'user-456',
+    title: 'Cap Topic',
+    description: 'Testing keyword cap enforcement.',
+    contextPrompt: '',
+    aiRole: 'Coach',
+    userRole: 'Learner',
+    targetKeywords: Array.from({ length: 51 }, (_, idx) => `kw${idx}`),
+  });
+} catch {
+  keywordCapCaught = true;
+}
+assert(keywordCapCaught, 'CustomTopic.create enforced 50-keyword cap');
+
+const cleanVocab = VocabularyItem.create({
+  id: 'v-clean',
+  userId: 'user-456',
+  word: 'articulate',
+  definitionEn: 'Having or showing the ability to speak fluently and coherently.',
+  collocations: ['', '   ', 'articulate speaker'],
+  synonyms: ['', 'eloquent'],
+});
+assert(cleanVocab.collocations.length === 1 && cleanVocab.synonyms.length === 1, 'VocabularyItem filtered blank collocations/synonyms');
+
+// PracticeSession non-finite duration
+const sessionNaNTest = PracticeSession.create({ id: 'sess-nan', userId: 'u-1', mode: 'ielts_part1' });
+sessionNaNTest.startRecording();
+let nanDurationCaught = false;
+try {
+  sessionNaNTest.completeRecording(NaN);
+} catch {
+  nanDurationCaught = true;
+}
+assert(nanDurationCaught, 'PracticeSession.completeRecording rejected NaN duration');
+
+// User out-of-order past session & local calendar day streak
+const localUser = User.create({
+  id: 'u-local',
+  email: EmailAddress.create('local@tamspeak.ai'),
+  displayName: 'Local Learner',
+});
+localUser.recordPracticeSession(120, new Date(2026, 9, 27, 23, 30));
+assert(localUser.streakDays === 1, 'Day 1 local streak is 1');
+localUser.recordPracticeSession(120, new Date(2026, 9, 28, 6, 30));
+assert(localUser.streakDays === 2, 'Local next morning increments streak to 2');
+// Out-of-order past session must not decrement or rewind lastPracticeDate
+localUser.recordPracticeSession(60, new Date(2026, 9, 26, 12, 0));
+assert(localUser.streakDays === 2, 'Out-of-order past session preserved streakDays');
+assert(localUser.lastPracticeDate === '2026-10-28', `Out-of-order past session preserved lastPracticeDate (got ${localUser.lastPracticeDate})`);
+
+let badDurationCaught = false;
+try {
+  localUser.recordPracticeSession(NaN);
+} catch {
+  badDurationCaught = true;
+}
+assert(badDurationCaught, 'User.recordPracticeSession rejected NaN duration');
+
 console.log('[SUCCESS] ALL PHASE 1 DOMAIN TESTS PASSED WITH 100% SUCCESS!');

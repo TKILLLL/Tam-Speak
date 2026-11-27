@@ -32,8 +32,17 @@ export class CreateCustomTopicUseCase {
     PromptSecurityGuard.validateUserInput(request.contextPrompt);
     PromptSecurityGuard.validateUserInput(request.aiRole);
     PromptSecurityGuard.validateUserInput(request.userRole);
+    if (Array.isArray(request.targetKeywords)) {
+      for (const keyword of request.targetKeywords) {
+        PromptSecurityGuard.validateUserInput(keyword);
+      }
+    }
 
-    const topicId = request.id || `topic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const topicId =
+      request.id ||
+      (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `topic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
     // 2. Instantiate Rich Domain Entity (enforces domain invariants)
     const topic = CustomTopic.create({

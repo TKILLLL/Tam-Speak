@@ -18,8 +18,8 @@ export class BandScore {
    * Factory method with strict validation against IELTS half-band standards.
    */
   public static create(score: number): BandScore {
-    if (typeof score !== 'number' || Number.isNaN(score)) {
-      throw new InvalidBandScoreError(score, 'Band score must be a valid number.');
+    if (typeof score !== 'number' || !Number.isFinite(score)) {
+      throw new InvalidBandScoreError(score, 'Band score must be a valid finite number.');
     }
 
     if (score < 0.0 || score > 9.0) {
@@ -30,8 +30,7 @@ export class BandScore {
     }
 
     // Must be divisible by 0.5 (e.g. 0.0, 0.5, 1.0 ... 8.5, 9.0)
-    const multiplied = Math.round(score * 10);
-    if (multiplied % 5 !== 0) {
+    if (!Number.isInteger(score * 2)) {
       throw new InvalidBandScoreError(
         score,
         `Band score ${score} is invalid. IELTS scores must be in increments of 0.5 (e.g., 6.0, 6.5, 7.0).`
@@ -49,8 +48,8 @@ export class BandScore {
    * - If average is .125, round down to .0; .375 -> .5; .625 -> .5; .875 -> 1.0
    */
   public static fromRawAverage(rawAverage: number): BandScore {
-    if (typeof rawAverage !== 'number' || Number.isNaN(rawAverage)) {
-      throw new InvalidBandScoreError(rawAverage, 'Average must be a valid number.');
+    if (typeof rawAverage !== 'number' || !Number.isFinite(rawAverage)) {
+      throw new InvalidBandScoreError(rawAverage, 'Average must be a valid finite number.');
     }
 
     const clamped = Math.max(0.0, Math.min(9.0, rawAverage));

@@ -48,7 +48,9 @@ export class CustomTopic {
     this._contextPrompt = props.contextPrompt;
     this._aiRole = props.aiRole;
     this._userRole = props.userRole;
-    this._targetKeywords = new Set(props.targetKeywords.map((k) => k.trim().toLowerCase()));
+    this._targetKeywords = new Set(
+      props.targetKeywords.map((k) => k.trim().toLowerCase()).filter(Boolean)
+    );
     this._targetLevel = props.targetLevel;
     this._isPublic = props.isPublic;
     this._createdAt = props.createdAt;
@@ -94,6 +96,13 @@ export class CustomTopic {
       throw new InvalidTopicError('User Role definition must be between 2 and 100 characters.');
     }
 
+    const dedupedKeywords = Array.from(
+      new Set((params.targetKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean))
+    );
+    if (dedupedKeywords.length > 50) {
+      throw new InvalidTopicError('A topic cannot have more than 50 target keywords.');
+    }
+
     const now = new Date();
     return new CustomTopic({
       id: params.id,
@@ -103,7 +112,7 @@ export class CustomTopic {
       contextPrompt: params.contextPrompt?.trim() ?? '',
       aiRole,
       userRole,
-      targetKeywords: params.targetKeywords ?? [],
+      targetKeywords: dedupedKeywords,
       targetLevel: params.targetLevel ?? 'b2',
       isPublic: params.isPublic ?? false,
       createdAt: now,

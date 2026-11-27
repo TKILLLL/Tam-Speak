@@ -54,11 +54,43 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
   const silenceStartTimeRef = useRef<number | null>(null);
   const detectedHesitationsRef = useRef<HesitationMarker[]>([]);
   const peakLevelRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   // Silence threshold: RMS below 0.015 is considered silence/pause
   const SILENCE_RMS_THRESHOLD = 0.015;
   // Hesitation threshold: minimum 800ms of consecutive silence
   const MIN_HESITATION_SECONDS = 0.8;
+
+  const stopStreamsAndNodes = useCallback(() => {
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+
+    if (sourceRef.current) {
+      try {
+        sourceRef.current.disconnect();
+      } catch {
+        // Safe ignore
+      }
+      sourceRef.current = null;
+    }
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Safe ignore
+        }
+      });
+      streamRef.current = null;
+    }
+
+    analyserRef.current = null;
+    silenceStartTimeRef.current = null;
+    SharedAudioContext.broadcastLevel(0);
+  }, []);
 
   const analyzeAudio = useCallback(() => {
     if (!analyserRef.current) return;
@@ -134,6 +166,9 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
   }, []);
 
   const startAnalyzing = useCallback(async (): Promise<MediaStream> => {
+    // Clean up any existing analyzer session before starting a new one
+    stopStreamsAndNodes();
+
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
@@ -144,22 +179,50 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
       },
     });
 
-    // Reuse singleton AudioContext to prevent Chrome/Safari 6-instance hardware limit
-    const audioContext = SharedAudioContext.getContext();
-    if (!audioContext) {
-      throw new Error('Web Audio API is not supported in this environment.');
+    if (!isMountedRef.current) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Safe ignore
+        }
+      });
+      throw new Error('Audio analyzer unmounted before microphone stream was initialized.');
     }
 
-    const analyser = audioContext.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.8;
+    try {
+      // Reuse singleton AudioContext to prevent Chrome/Safari 6-instance hardware limit
+      const audioContext = SharedAudioContext.getContext();
+      if (!audioContext) {
+        throw new Error('Web Audio API is not supported in this environment.');
+      }
 
-    const source = audioContext.createMediaStreamSource(stream);
-    source.connect(analyser);
+      const ctxState = audioContext.state as string;
+      if (ctxState === 'suspended' || ctxState === 'interrupted') {
+        audioContext.resume().catch(() => {});
+      }
 
-    sourceRef.current = source;
-    analyserRef.current = analyser;
-    streamRef.current = stream;
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.8;
+
+      const source = audioContext.createMediaStreamSource(stream);
+      source.connect(analyser);
+
+      sourceRef.current = source;
+      analyserRef.current = analyser;
+      streamRef.current = stream;
+    } catch (err) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Safe ignore
+        }
+      });
+      stopStreamsAndNodes();
+      throw err;
+    }
 
     detectedHesitationsRef.current = [];
     peakLevelRef.current = 0;
@@ -174,48 +237,29 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
 
     animFrameRef.current = requestAnimationFrame(analyzeAudio);
     return stream;
-  }, [analyzeAudio]);
+  }, [analyzeAudio, stopStreamsAndNodes]);
 
   const stopAnalyzing = useCallback((wordCount = 0) => {
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
-      animFrameRef.current = null;
+    const startTime = recordingStartTimeRef.current;
+    recordingStartTimeRef.current = 0;
+
+    stopStreamsAndNodes();
+
+    if (isMountedRef.current) {
+      setIsListening(false);
+      setAudioLevel(0);
+      setFrequencyData(new Array(32).fill(0));
     }
 
-    if (sourceRef.current) {
-      try {
-        sourceRef.current.disconnect();
-      } catch {
-        // Safe ignore
-      }
-      sourceRef.current = null;
-    }
-
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch {
-          // Safe ignore
-        }
-      });
-      streamRef.current = null;
-    }
-
-    analyserRef.current = null;
-    SharedAudioContext.broadcastLevel(0);
-
-    setIsListening(false);
-    setAudioLevel(0);
-    setFrequencyData(new Array(32).fill(0));
-
-    const totalDuration = (Date.now() - recordingStartTimeRef.current) / 1000;
-    const finalDuration = Math.max(1, Math.round(totalDuration * 10) / 10);
+    const totalDuration = startTime > 0 ? (Date.now() - startTime) / 1000 : 0;
+    const finalDuration = startTime > 0 ? Math.max(1, Math.round(totalDuration * 10) / 10) : 0;
 
     // Compute WPM: words / (minutes)
     const minutes = finalDuration / 60;
     const calculatedWpm = minutes > 0 && wordCount > 0 ? Math.round(wordCount / minutes) : 0;
-    setCurrentWpm(calculatedWpm);
+    if (isMountedRef.current) {
+      setCurrentWpm(calculatedWpm);
+    }
 
     const silenceDurations = detectedHesitationsRef.current.map((h) => h.durationSeconds);
 
@@ -226,30 +270,15 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
       silenceDurations,
       peakLevel: peakLevelRef.current,
     };
-  }, []);
+  }, [stopStreamsAndNodes]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-      if (sourceRef.current) {
-        try {
-          sourceRef.current.disconnect();
-        } catch {
-          // ignore
-        }
-      }
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => {
-          try {
-            t.stop();
-          } catch {
-            // ignore
-          }
-        });
-      }
-      SharedAudioContext.broadcastLevel(0);
+      isMountedRef.current = false;
+      stopStreamsAndNodes();
     };
-  }, []);
+  }, [stopStreamsAndNodes]);
 
   return useMemo(
     () => ({
