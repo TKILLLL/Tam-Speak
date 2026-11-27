@@ -59,7 +59,7 @@ Gemini API Key được nhập trong mục **AI & Voice Settings**. Không đặ
 npm run dev
 ```
 
-Mở URL Vite hiển thị trong terminal, thường là `http://localhost:5173`.
+Mở URL Vite hiển thị trong terminal, mặc định là `http://localhost:3000`.
 
 ## Kiểm tra và build
 
@@ -82,11 +82,14 @@ npm run preview
 ```text
 src/
 ├── application/       # Use cases và DTO
+├── di/                # Dependency injection container
 ├── domain/            # Entity, value object, interface, domain error
 ├── infrastructure/
-│   ├── ai/            # Gemini gateway, AI service và provider strategy
+│   ├── ai/            # Gemini gateway, streaming service, AI service và provider strategy
 │   ├── audio/         # Recorder, STT/TTS, audio analyzer, phonetic normalizer
 │   ├── database/      # Supabase và Dexie
+│   ├── external/      # Free Dictionary, Datamuse, LanguageTool, Translate và PhoneticAlignmentEngine
+│   ├── ingestion/     # Raw data validation và ingestion
 │   ├── repositories/  # Repository implementations
 │   └── security/      # Settings, vault, prompt guard, rate limiter
 ├── presentation/

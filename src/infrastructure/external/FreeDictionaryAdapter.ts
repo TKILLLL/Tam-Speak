@@ -40,10 +40,12 @@ export class FreeDictionaryAdapter {
     }
 
     const url = `${FreeDictionaryAdapter.BASE_URL}/${encodeURIComponent(cleanedWord)}`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
 
     try {
       const response = await fetch(url, {
-        signal: AbortSignal.timeout(5000),
+        signal: controller.signal,
       });
       if (response.status === 404) {
         FreeDictionaryAdapter.memoryCache.set(cleanedWord, null);
@@ -71,7 +73,8 @@ export class FreeDictionaryAdapter {
             ipaString = p.text;
           }
           if (!audioUrl && p.audio && p.audio.trim().length > 0) {
-            audioUrl = p.audio;
+            const trimmedAudio = p.audio.trim();
+            audioUrl = trimmedAudio.startsWith('//') ? `https:${trimmedAudio}` : trimmedAudio;
           }
         }
       }
@@ -86,8 +89,8 @@ export class FreeDictionaryAdapter {
         }
       }
 
-      const meanings = entry.meanings.map((m) => {
-        const firstDef = m.definitions[0];
+      const meanings = (entry.meanings || []).map((m) => {
+        const firstDef = m.definitions?.[0];
         const allSynonyms = Array.from(
           new Set([...(m.synonyms || []), ...(firstDef?.synonyms || [])])
         );
@@ -122,6 +125,8 @@ export class FreeDictionaryAdapter {
     } catch {
       // In case of network errors or offline state, return null so application remains resilient
       return null;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 }

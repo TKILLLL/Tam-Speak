@@ -15,6 +15,22 @@ interface DatamuseResultItem {
  */
 export class DatamuseAdapter {
   private static readonly BASE_URL = 'https://api.datamuse.com/words';
+  private static readonly REQUEST_TIMEOUT_MS = 5000;
+
+  private async fetchJsonWithTimeout<T>(url: string): Promise<T | null> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), DatamuseAdapter.REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) return null;
+      return (await response.json()) as T;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
 
   /**
    * Fetches collocations for a word (combining frequent subsequent and preceding words).
@@ -25,14 +41,27 @@ export class DatamuseAdapter {
 
     try {
       // 1. Fetch frequent words that follow this word (e.g., 'make' -> 'decision')
-      const followersPromise = fetch(`${DatamuseAdapter.BASE_URL}?rel_bga=${encodeURIComponent(cleaned)}&max=10`);
+      const followersPromise = this.fetchJsonWithTimeout<DatamuseResultItem[]>(
+        `${DatamuseAdapter.BASE_URL}?rel_bga=${encodeURIComponent(cleaned)}&max=10`
+      );
       // 2. Fetch frequent words that precede this word (e.g., 'decision' -> 'make', 'difficult')
-      const predecessorsPromise = fetch(`${DatamuseAdapter.BASE_URL}?rel_bgb=${encodeURIComponent(cleaned)}&max=10`);
+      const predecessorsPromise = this.fetchJsonWithTimeout<DatamuseResultItem[]>(
+        `${DatamuseAdapter.BASE_URL}?rel_bgb=${encodeURIComponent(cleaned)}&max=10`
+      );
 
-      const [resFollowers, resPredecessors] = await Promise.all([followersPromise, predecessorsPromise]);
+      const [followersRes, predecessorsRes] = await Promise.allSettled([
+        followersPromise,
+        predecessorsPromise,
+      ]);
 
-      const followers = resFollowers.ok ? ((await resFollowers.json()) as DatamuseResultItem[]) : [];
-      const predecessors = resPredecessors.ok ? ((await resPredecessors.json()) as DatamuseResultItem[]) : [];
+      const followers =
+        followersRes.status === 'fulfilled' && Array.isArray(followersRes.value)
+          ? followersRes.value
+          : [];
+      const predecessors =
+        predecessorsRes.status === 'fulfilled' && Array.isArray(predecessorsRes.value)
+          ? predecessorsRes.value
+          : [];
 
       const suggestions: CollocationSuggestion[] = [];
 
@@ -72,14 +101,9 @@ export class DatamuseAdapter {
     const cleaned = word.trim().toLowerCase();
     if (!cleaned) return [];
 
-    try {
-      const response = await fetch(`${DatamuseAdapter.BASE_URL}?rel_syn=${encodeURIComponent(cleaned)}&max=10`);
-      if (!response.ok) return [];
-
-      const results = (await response.json()) as DatamuseResultItem[];
-      return results.map((r) => r.word);
-    } catch {
-      return [];
-    }
+    const results = await this.fetchJsonWithTimeout<DatamuseResultItem[]>(
+      `${DatamuseAdapter.BASE_URL}?rel_syn=${encodeURIComponent(cleaned)}&max=10`
+    );
+    return Array.isArray(results) ? results.map((r) => r.word) : [];
   }
 }

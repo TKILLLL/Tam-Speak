@@ -25,12 +25,16 @@ export interface PhoneticAlignmentResult {
  * - Stress placement errors (e.g. first vs second syllable stress)
  */
 export class PhoneticAlignmentEngine {
+  private static readonly ENDING_DIGRAPHS = ['tʃ', 'dʒ'] as const;
+
   private static readonly ENDING_CONSONANTS = new Set([
-    's', 'z', 't', 'd', 'k', 'g', 'θ', 'ð', 'ʃ', 'ʒ', 'tʃ', 'dʒ', 'p', 'b', 'm', 'n', 'ŋ', 'l', 'r'
+    's', 'z', 't', 'd', 'k', 'g', 'θ', 'ð', 'ʃ', 'ʒ', 'p', 'b', 'm', 'n', 'ŋ', 'l', 'r', 'f', 'v',
   ]);
 
   private static readonly VOWEL_SYMBOLS = new Set([
-    'iː', 'ɪ', 'e', 'æ', 'ɑː', 'ɒ', 'ɔː', 'ʊ', 'uː', 'ʌ', 'ɜː', 'ə', 'eɪ', 'aɪ', 'ɔɪ', 'aʊ', 'əʊ', 'oʊ', 'ɪə', 'eə', 'ʊə'
+    'iː', 'ɪ', 'i', 'e', 'ɛ', 'æ', 'ɑː', 'ɑ', 'ɒ', 'ɔː', 'ɔ', 'ʊ', 'uː', 'u',
+    'ʌ', 'ɜː', 'ɜ', 'ɝ', 'ɚ', 'ə', 'a', 'o',
+    'eɪ', 'aɪ', 'ɔɪ', 'aʊ', 'əʊ', 'oʊ', 'ɪə', 'eə', 'ʊə',
   ]);
 
   public static alignPhonetics(
@@ -40,9 +44,9 @@ export class PhoneticAlignmentEngine {
     const expectedClean = expectedVo.getCleanedIPA();
     const spokenClean = spokenVo.getCleanedIPA();
 
-    // 1. Check for stress divergence
-    const expectedStressIndex = expectedVo.getPrimaryStressSyllableIndex();
-    const spokenStressIndex = spokenVo.getPrimaryStressSyllableIndex();
+    // 1. Check for stress divergence (dot-independent syllable count before primary stress ˈ)
+    const expectedStressIndex = this.countSyllablesBeforePrimaryStress(expectedClean);
+    const spokenStressIndex = this.countSyllablesBeforePrimaryStress(spokenClean);
     const isStressDivergent =
       expectedStressIndex !== -1 &&
       spokenStressIndex !== -1 &&
@@ -72,30 +76,41 @@ export class PhoneticAlignmentEngine {
       };
     }
 
-    // 1. Check for missing ending sound (very common in ESL speakers)
-    const lastExpectedChar = expectedClean.slice(-1);
-    const lastSpokenChar = spokenClean.slice(-1);
+    const expectedBase = expectedClean.replace(/[ˈˌ.\s͡]/g, '');
+    const spokenBase = spokenClean.replace(/[ˈˌ.\s͡]/g, '');
 
-    if (
-      PhoneticAlignmentEngine.ENDING_CONSONANTS.has(lastExpectedChar) &&
-      lastExpectedChar !== lastSpokenChar &&
-      !spokenClean.endsWith(lastExpectedChar)
-    ) {
-      return {
-        expectedIPA: expectedVo.toEnclosedString(),
-        spokenIPA: spokenVo.toEnclosedString(),
-        accuracyScore: accuracy,
-        isCorrect: false,
-        errorType: 'missing_ending_sound',
-        detailedAnalysis: `Missing final consonant sound /${lastExpectedChar}/. Make sure to release the ending sound clearly.`,
-      };
+    // 2. Check for missing ending sound (omitted final consonant or cluster ending, not substitution)
+    const expectedEnding = this.extractEndingConsonant(expectedBase);
+    const spokenEnding = this.extractEndingConsonant(spokenBase);
+
+    if (expectedEnding && expectedEnding !== spokenEnding) {
+      const expectedStem = expectedBase.slice(0, expectedBase.length - expectedEnding.length);
+      const stemEnding = this.extractEndingConsonant(expectedStem);
+      const isDroppedEnding =
+        spokenEnding === null ||
+        (spokenBase.length < expectedBase.length && stemEnding !== null && spokenEnding === stemEnding);
+
+      if (isDroppedEnding) {
+        return {
+          expectedIPA: expectedVo.toEnclosedString(),
+          spokenIPA: spokenVo.toEnclosedString(),
+          accuracyScore: accuracy,
+          isCorrect: false,
+          errorType: 'missing_ending_sound',
+          detailedAnalysis: `Missing final consonant sound /${expectedEnding}/. Make sure to release the ending sound clearly.`,
+        };
+      }
     }
 
-    // 2. Check for vowel distortion
-    const expectedVowels = this.extractVowels(expectedClean);
-    const spokenVowels = this.extractVowels(spokenClean);
+    // 3. Check for vowel distortion
+    const expectedVowels = this.extractVowels(expectedBase);
+    const spokenVowels = this.extractVowels(spokenBase);
 
-    if (expectedVowels.length === spokenVowels.length && expectedVowels.some((v, i) => v !== spokenVowels[i])) {
+    if (
+      expectedVowels.length > 0 &&
+      expectedVowels.length === spokenVowels.length &&
+      expectedVowels.some((v, i) => v !== spokenVowels[i])
+    ) {
       return {
         expectedIPA: expectedVo.toEnclosedString(),
         spokenIPA: spokenVo.toEnclosedString(),
@@ -103,6 +118,18 @@ export class PhoneticAlignmentEngine {
         isCorrect: false,
         errorType: 'wrong_vowel',
         detailedAnalysis: `Vowel sound divergence. Expected /${expectedVowels.join(', ')}/ but detected /${spokenVowels.join(', ')}/.`,
+      };
+    }
+
+    // 4. Check for omitted segments when spoken is a strict shorter subsequence
+    if (spokenBase.length < expectedBase.length && this.isSubsequence(spokenBase, expectedBase)) {
+      return {
+        expectedIPA: expectedVo.toEnclosedString(),
+        spokenIPA: spokenVo.toEnclosedString(),
+        accuracyScore: accuracy,
+        isCorrect: false,
+        errorType: 'omission',
+        detailedAnalysis: 'Omitted sound segment detected. Articulate every syllable and consonant cluster clearly.',
       };
     }
 
@@ -116,19 +143,47 @@ export class PhoneticAlignmentEngine {
     };
   }
 
+  private static countSyllablesBeforePrimaryStress(ipa: string): number {
+    const normalized = ipa.replace(/[ˌ.\s͡]/g, '');
+    const stressIndex = normalized.indexOf('ˈ');
+    if (stressIndex === -1) return -1;
+    const prefix = normalized.slice(0, stressIndex);
+    if (prefix.length === 0) return 0;
+    return Math.max(1, this.extractVowels(prefix).length);
+  }
+
+  private static extractEndingConsonant(baseIpa: string): string | null {
+    if (!baseIpa) return null;
+    for (const digraph of PhoneticAlignmentEngine.ENDING_DIGRAPHS) {
+      if (baseIpa.endsWith(digraph)) return digraph;
+    }
+    const lastChar = baseIpa.slice(-1);
+    return PhoneticAlignmentEngine.ENDING_CONSONANTS.has(lastChar) ? lastChar : null;
+  }
+
+  private static isSubsequence(shorter: string, longer: string): boolean {
+    if (!shorter) return false;
+    let i = 0;
+    for (let j = 0; j < longer.length && i < shorter.length; j++) {
+      if (shorter[i] === longer[j]) i++;
+    }
+    return i === shorter.length;
+  }
+
   private static extractVowels(ipa: string): string[] {
+    const clean = ipa.replace(/[ˈˌ.\s͡]/g, '');
     const vowels: string[] = [];
     let i = 0;
-    while (i < ipa.length) {
+    while (i < clean.length) {
       // Check 2-character vowels first
-      const twoChar = ipa.slice(i, i + 2);
+      const twoChar = clean.slice(i, i + 2);
       if (PhoneticAlignmentEngine.VOWEL_SYMBOLS.has(twoChar)) {
         vowels.push(twoChar);
         i += 2;
         continue;
       }
       // Check 1-character vowel
-      const oneChar = ipa.slice(i, i + 1);
+      const oneChar = clean.slice(i, i + 1);
       if (PhoneticAlignmentEngine.VOWEL_SYMBOLS.has(oneChar)) {
         vowels.push(oneChar);
         i += 1;

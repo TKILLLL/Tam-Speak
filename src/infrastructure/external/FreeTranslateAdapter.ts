@@ -75,13 +75,21 @@ export class FreeTranslateAdapter {
       if (!response.ok) return null;
 
       const data = (await response.json()) as {
+        responseStatus?: number | string;
         responseData?: {
           translatedText?: string;
         };
       };
 
+      if (data.responseStatus !== undefined && Number(data.responseStatus) !== 200) {
+        return null;
+      }
+
       const translated = data.responseData?.translatedText;
-      return translated?.trim() || null;
+      if (!translated || /^MYMEMORY WARNING:/i.test(translated.trim())) {
+        return null;
+      }
+      return translated.trim() || null;
     } finally {
       clearTimeout(timeoutId);
     }

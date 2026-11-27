@@ -34,11 +34,14 @@ export class UnifiedDictionaryGateway implements IDictionaryGateway {
     const cleaned = word.trim().toLowerCase();
     if (!cleaned) return null;
 
-    // 1. Check offline dictionary in Dexie
-    const offlineRecord = await dexieDb.lookupIPA(cleaned);
+    // 1. Check offline dictionary in Dexie (best-effort; IndexedDB may be unavailable)
+    const offlineLookupPromise = dexieDb.lookupIPA(cleaned).catch(() => undefined);
 
     // 2. Fetch full definitions from Free Dictionary API
-    const onlineResult = await this.freeDictionaryAdapter.fetchWordDetails(cleaned);
+    const [offlineRecord, onlineResult] = await Promise.all([
+      offlineLookupPromise,
+      this.freeDictionaryAdapter.fetchWordDetails(cleaned),
+    ]);
 
     if (onlineResult) {
       // If online result has no IPA but offline has, merge them

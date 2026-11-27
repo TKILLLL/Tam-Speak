@@ -1,17 +1,26 @@
 import { useTamSpeakStore } from '../../presentation/store';
 import { normalizeGeminiContents } from './normalizeGeminiContents';
 import { SettingsStore } from '../security/SettingsStore';
+import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 import { GEMINI_CHAT_MODEL_PRIORITY } from './GeminiModels';
 
 // Ephemeral in-memory personal BYOK key (RAM-only per authenticated user)
 let inMemoryPersonalApiKey: string | null = null;
+let personalKeyGeneration = 0;
 
 export function setPersonalApiKey(key: string | null): void {
-  inMemoryPersonalApiKey = key && key.trim().length > 0 ? key.trim() : null;
+  const next = key && key.trim().length > 0 ? key.trim() : null;
+  if (next !== inMemoryPersonalApiKey) {
+    inMemoryPersonalApiKey = next;
+    personalKeyGeneration += 1;
+    aiService?.resetTransientState();
+  }
 }
 
 export function clearPersonalApiKey(): void {
   inMemoryPersonalApiKey = null;
+  personalKeyGeneration += 1;
+  aiService?.resetTransientState();
 }
 
 export const GEMINI_MODELS_FALLBACK_CHAIN = GEMINI_CHAT_MODEL_PRIORITY;
@@ -22,15 +31,36 @@ const MAX_MODEL_ATTEMPTS = 2;
 const MAX_AUTOMATIC_429_RETRIES = 1;
 const MAX_AUTOMATIC_503_RETRIES = 1;
 const MAX_RATE_LIMIT_BACKOFF_MS = 30_000;
+const MAX_VOCAB_CACHE_ENTRIES = 50;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    return Promise.reject(abortErr);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function parseRetryAfterMs(response: Response, body: string): number | null {
   const retryAfterHeader = response.headers.get('Retry-After');
-  if (retryAfterHeader) {
-    const seconds = Number(retryAfterHeader);
+  if (retryAfterHeader && retryAfterHeader.trim().length > 0) {
+    const seconds = Number(retryAfterHeader.trim());
     if (Number.isFinite(seconds)) {
       return Math.max(0, seconds * 1000);
     }
@@ -160,6 +190,17 @@ export class AIService {
   private consecutiveRateLimits = 0;
   private serviceUnavailableUntil = 0;
   private consecutive503s = 0;
+  private lastKeyGeneration = personalKeyGeneration;
+
+  public resetTransientState(): void {
+    this.activeModelIndex = 0;
+    this.rateLimitUntil = 0;
+    this.consecutiveRateLimits = 0;
+    this.serviceUnavailableUntil = 0;
+    this.consecutive503s = 0;
+    this.vocabHintsCache.clear();
+    this.lastKeyGeneration = personalKeyGeneration;
+  }
 
   /**
    * Retrieves active Gemini API Key from the global resolver
@@ -185,6 +226,7 @@ export class AIService {
     maxOutputTokens?: number;
     timeoutMs?: number;
     overallTimeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<string> {
     const {
       systemPrompt,
@@ -194,10 +236,22 @@ export class AIService {
       maxOutputTokens = 1200,
       timeoutMs = 8_000,
       overallTimeoutMs = 9_000,
+      signal,
     } = params;
+    if (signal?.aborted) {
+      const abortErr = new Error('Yêu cầu AI đã bị hủy.');
+      abortErr.name = 'AbortError';
+      (abortErr as any).isFatalAuthOrClientError = true;
+      throw abortErr;
+    }
+
     const apiKey = this.getActiveApiKey();
     if (!apiKey) {
       throw new Error('Chưa có Gemini API Key. Hãy thêm key cá nhân trong Cài đặt → AI & Voice Settings.');
+    }
+
+    if (this.lastKeyGeneration !== personalKeyGeneration) {
+      this.resetTransientState();
     }
 
     const remainingRateLimitMs = this.rateLimitUntil - Date.now();
@@ -214,18 +268,26 @@ export class AIService {
 
     const errors: string[] = [];
     const overallDeadline = Date.now() + overallTimeoutMs;
+    const startModelIndex = this.activeModelIndex;
     let automatic429Retries = 0;
     let automatic503Retries = 0;
 
     // Try at most two models for 404. A 429, 503, or connectivity error is
     // handled on its own so the fallback chain cannot multiply failed requests.
     for (let i = 0; i < Math.min(GEMINI_MODELS_FALLBACK_CHAIN.length, MAX_MODEL_ATTEMPTS); i++) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Yêu cầu AI đã bị hủy.');
+        abortErr.name = 'AbortError';
+        (abortErr as any).isFatalAuthOrClientError = true;
+        throw abortErr;
+      }
+
       const remainingTime = overallDeadline - Date.now();
       if (remainingTime < 1000) {
         break; // Approaching deadline, prevent blocking user
       }
 
-      const modelIndex = (this.activeModelIndex + i) % GEMINI_MODELS_FALLBACK_CHAIN.length;
+      const modelIndex = (startModelIndex + i) % GEMINI_MODELS_FALLBACK_CHAIN.length;
       const modelName = GEMINI_MODELS_FALLBACK_CHAIN[modelIndex]!;
       const url = `/api/gemini/models/${modelName}:generateContent`;
 
@@ -244,6 +306,10 @@ export class AIService {
       const perAttemptTimeout = Math.min(timeoutMs, remainingTime);
       const controller = new AbortController();
       const timeoutTimer = setTimeout(() => controller.abort(), perAttemptTimeout);
+      const onExternalAbort = () => controller.abort();
+      if (signal) {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
 
       try {
         const response = await fetch(url, {
@@ -256,8 +322,6 @@ export class AIService {
           signal: controller.signal,
         });
 
-        clearTimeout(timeoutTimer);
-
         // Case 3: Stop fallback immediately on HTTP 400/401/403 (Invalid key or bad request)
         if (response.status === 401 || response.status === 403) {
           const fatalErr = new Error(
@@ -269,8 +333,9 @@ export class AIService {
 
         if (response.status === 400) {
           const errBody = await response.text().catch(() => '');
+          const safeBody = SensitiveDataRedactor.redactString(errBody).slice(0, 250);
           const fatalErr = new Error(
-            `Cấu trúc yêu cầu không hợp lệ (HTTP 400 trên model ${modelName}): ${errBody.slice(0, 250)}`
+            `Cấu trúc yêu cầu không hợp lệ (HTTP 400 trên model ${modelName}): ${safeBody}`
           );
           (fatalErr as any).isFatalAuthOrClientError = true;
           throw fatalErr;
@@ -293,7 +358,7 @@ export class AIService {
             Date.now() + retryAfterMs + 1_000 < overallDeadline
           ) {
             automatic429Retries += 1;
-            await sleep(retryAfterMs);
+            await sleep(retryAfterMs, signal);
             this.rateLimitUntil = 0;
             i -= 1;
             continue;
@@ -318,7 +383,7 @@ export class AIService {
             Date.now() + retryAfterMs + 1_000 < overallDeadline
           ) {
             automatic503Retries += 1;
-            await sleep(retryAfterMs);
+            await sleep(retryAfterMs, signal);
             this.serviceUnavailableUntil = 0;
             i -= 1;
             continue;
@@ -332,7 +397,8 @@ export class AIService {
         // A missing model can be fixed by trying the next model in the chain.
         if (response.status === 404) {
           const errBody = await response.text().catch(() => '');
-          console.warn(`[Gemini REST Failover] Model ${modelName} returned HTTP ${response.status}: ${errBody.slice(0, 100)}. Trying another model.`);
+          const safeBody = SensitiveDataRedactor.redactString(errBody).slice(0, 100);
+          console.warn(`[Gemini REST Failover] Model ${modelName} returned HTTP ${response.status}: ${safeBody}. Trying another model.`);
           errors.push(`${modelName} (HTTP ${response.status})`);
           this.activeModelIndex = (modelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
           useTamSpeakStore.getState().setActiveAIProvider(GEMINI_MODELS_FALLBACK_CHAIN[this.activeModelIndex]!);
@@ -341,7 +407,8 @@ export class AIService {
 
         if (!response.ok) {
           const errBody = await response.text().catch(() => '');
-          const apiError = new Error(`Gemini API trả về HTTP ${response.status}: ${errBody.slice(0, 200)}`);
+          const safeBody = SensitiveDataRedactor.redactString(errBody).slice(0, 200);
+          const apiError = new Error(`Gemini API trả về HTTP ${response.status}: ${safeBody}`);
           (apiError as any).isNonRetryable = true;
           throw apiError;
         }
@@ -367,7 +434,6 @@ export class AIService {
         useTamSpeakStore.getState().setActiveAIProvider(modelName);
         return text.trim();
       } catch (err: any) {
-        clearTimeout(timeoutTimer);
         // A network timeout, 429, or client/configuration error is not fixed by
         // sending the same audio to several other model endpoints.
         if (err?.isFatalAuthOrClientError || err?.isNonRetryable) {
@@ -375,22 +441,30 @@ export class AIService {
         }
 
         if (err?.name === 'AbortError') {
+          if (signal?.aborted) {
+            throw err;
+          }
           throw new Error(`Gemini chưa phản hồi trong ${Math.ceil(perAttemptTimeout / 1000)} giây. Bạn có thể thử lại sau.`);
         }
 
         if (err instanceof TypeError) {
-          throw new Error(`Không kết nối được tới Gemini: ${(err as Error).message}`);
+          throw new Error(`Không kết nối được tới Gemini: ${SensitiveDataRedactor.redactString((err as Error).message)}`);
         }
 
-        const errMsg = (err as Error).message;
+        const errMsg = SensitiveDataRedactor.redactString((err as Error).message);
         errors.push(`${modelName}: ${errMsg}`);
         // Fallback only for unexpected model-specific errors.
         this.activeModelIndex = (modelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
         useTamSpeakStore.getState().setActiveAIProvider(GEMINI_MODELS_FALLBACK_CHAIN[this.activeModelIndex]!);
+      } finally {
+        clearTimeout(timeoutTimer);
+        if (signal) {
+          signal.removeEventListener('abort', onExternalAbort);
+        }
       }
     }
 
-    throw new Error(`Tất cả các model Gemini đều thất bại: ${errors.join(' | ')}. Vui lòng kiểm tra lại API Key trong mục Settings.`);
+    throw new Error(`Tất cả các model Gemini đều thất bại: ${SensitiveDataRedactor.redactString(errors.join(' | '))}. Vui lòng kiểm tra lại API Key trong mục Settings.`);
   }
 
   /**
@@ -483,6 +557,12 @@ Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
       throw new Error('AI trả về dữ liệu gợi ý từ vựng không hợp lệ. Hãy thử làm mới.');
     }
 
+    if (this.vocabHintsCache.size >= MAX_VOCAB_CACHE_ENTRIES) {
+      const oldestKey = this.vocabHintsCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.vocabHintsCache.delete(oldestKey);
+      }
+    }
     this.vocabHintsCache.set(cacheKey, parsed);
     return parsed;
   }
@@ -499,6 +579,7 @@ Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
     isFullMock?: boolean;
     partName?: string;
     audioBlob?: Blob;
+    signal?: AbortSignal;
   }): Promise<ExaminerTurnResult> {
     const systemPrompt = `You are an authentic, encouraging IELTS Speaking Examiner in a real interview.
 
@@ -543,11 +624,14 @@ ${params.nextPlannedQuestion ? `Next Planned Question: "${params.nextPlannedQues
 Listen to the attached audio, transcribe it, then generate JSON evaluation and transition.`;
 
     const userMessage: ChatMessage = { role: 'user', content: userPrompt };
-    if (params.audioBlob) {
-      userMessage.inlineData = {
-        mimeType: params.audioBlob.type.split(';')[0] || 'audio/webm',
-        data: await this.blobToBase64(params.audioBlob),
-      };
+    if (params.audioBlob && params.audioBlob.size > 0) {
+      const base64Audio = await this.blobToBase64(params.audioBlob);
+      if (base64Audio) {
+        userMessage.inlineData = {
+          mimeType: params.audioBlob.type.split(';')[0]?.trim().toLowerCase() || 'audio/webm',
+          data: base64Audio,
+        };
+      }
     }
 
     const raw = await this.generateContent({
@@ -558,21 +642,50 @@ Listen to the attached audio, transcribe it, then generate JSON evaluation and t
       maxOutputTokens: 700,
       timeoutMs: 24_000,
       overallTimeoutMs: 25_000,
+      signal: params.signal,
     });
 
-    const parsed = this.cleanAndParseJson<ExaminerTurnResult>(raw, {
-      feedbackTransition: '',
-      nextQuestion: params.nextPlannedQuestion || '',
-      suggestedUpgrade: '',
-      inferredIntendedSentence: undefined,
-      mistakes: [],
-      speechAnalysis: {
-        fluencyNote: '',
-        grammarNote: '',
-      },
-    });
+    const parsed = this.cleanAndParseJson<Partial<ExaminerTurnResult>>(raw, {});
+    const rawMistakes: unknown[] = Array.isArray(parsed.mistakes) ? parsed.mistakes : [];
+    const safeMistakes = rawMistakes
+      .filter(
+        (m): m is { word: string; ipa?: string; reason?: string; suggestedAlternative?: string } =>
+          Boolean(m && typeof m === 'object' && typeof (m as any).word === 'string' && (m as any).word.trim().length > 0)
+      )
+      .slice(0, 3)
+      .map((m) => ({
+        word: m.word.trim(),
+        ipa: typeof m.ipa === 'string' ? m.ipa : '',
+        reason: typeof m.reason === 'string' ? m.reason : '',
+        suggestedAlternative: typeof m.suggestedAlternative === 'string' ? m.suggestedAlternative : '',
+      }));
 
-    return parsed;
+    return {
+      feedbackTransition: typeof parsed.feedbackTransition === 'string' ? parsed.feedbackTransition : '',
+      nextQuestion:
+        typeof parsed.nextQuestion === 'string' && parsed.nextQuestion.trim().length > 0
+          ? parsed.nextQuestion
+          : params.nextPlannedQuestion || '',
+      suggestedUpgrade: typeof parsed.suggestedUpgrade === 'string' ? parsed.suggestedUpgrade : '',
+      inferredIntendedSentence:
+        typeof parsed.inferredIntendedSentence === 'string' && parsed.inferredIntendedSentence.trim().length > 0
+          ? parsed.inferredIntendedSentence
+          : undefined,
+      mistakes: safeMistakes,
+      speechAnalysis:
+        parsed.speechAnalysis && typeof parsed.speechAnalysis === 'object'
+          ? {
+              fluencyNote:
+                typeof parsed.speechAnalysis.fluencyNote === 'string'
+                  ? parsed.speechAnalysis.fluencyNote
+                  : '',
+              grammarNote:
+                typeof parsed.speechAnalysis.grammarNote === 'string'
+                  ? parsed.speechAnalysis.grammarNote
+                  : '',
+            }
+          : { fluencyNote: '', grammarNote: '' },
+    };
   }
 
   /**

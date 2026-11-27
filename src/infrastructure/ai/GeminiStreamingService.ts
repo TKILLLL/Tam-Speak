@@ -4,6 +4,7 @@
  * arrive, so the caller can start TTS before the response finishes.
  */
 import { normalizeGeminiContents } from './normalizeGeminiContents';
+import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 export const GEMINI_VOICE_CONFIG = {
   model: 'gemini-2.0-flash',
   temperature: 0.6,
@@ -58,6 +59,7 @@ export class SentenceSplitter {
 export class SentenceTTSQueue {
   private queue: string[] = [];
   private active = false;
+  private generation = 0;
 
   constructor(
     private readonly speak: (text: string, done: () => void) => void,
@@ -71,6 +73,12 @@ export class SentenceTTSQueue {
     this.drain();
   }
 
+  clear(): void {
+    this.generation += 1;
+    this.queue = [];
+    this.active = false;
+  }
+
   private drain(): void {
     if (this.active) return;
     if (this.queue.length === 0) {
@@ -78,11 +86,18 @@ export class SentenceTTSQueue {
       return;
     }
     this.active = true;
+    const gen = this.generation;
     const next = this.queue.shift()!;
-    this.speak(next, () => {
+    const done = () => {
+      if (this.generation !== gen) return;
       this.active = false;
       this.drain();
-    });
+    };
+    try {
+      this.speak(next, done);
+    } catch {
+      done();
+    }
   }
 }
 
@@ -93,6 +108,7 @@ export class GeminiStreamingService {
     history: Array<{ role: 'user' | 'model'; text: string }>;
     onSentence: (sentence: string) => void;
     signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<string> {
     if (!params.apiKey.trim()) throw new Error('Gemini API key is required.');
     const model = params.model?.trim() || GEMINI_VOICE_CONFIG.model;
@@ -101,54 +117,112 @@ export class GeminiStreamingService {
       role: turn.role,
       content: turn.text,
     })));
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-goog-api-key': params.apiKey.trim() },
-      body: JSON.stringify({
-        contents,
-        systemInstruction: { parts: [{ text: GEMINI_VOICE_SYSTEM_INSTRUCTION }] },
-        generationConfig: {
-          temperature: GEMINI_VOICE_CONFIG.temperature,
-          topP: GEMINI_VOICE_CONFIG.topP,
-          topK: GEMINI_VOICE_CONFIG.topK,
-          maxOutputTokens: GEMINI_VOICE_CONFIG.maxOutputTokens,
-        },
-        // No tools are declared: search, code execution, and function calling are disabled.
-      }),
-      signal: params.signal,
-    });
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
-      throw new Error(`Gemini streaming request failed (${response.status}): ${detail.slice(0, 240)}`);
-    }
-    if (!response.body) throw new Error('Gemini did not return a streaming response body.');
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    const splitter = new SentenceSplitter();
-    let pending = '';
-    let fullText = '';
-    const emit = (delta: string) => {
-      fullText += delta;
-      for (const sentence of splitter.push(delta)) params.onSentence(sentence);
-    };
-
-    while (true) {
-      const { value, done } = await reader.read();
-      pending += decoder.decode(value, { stream: !done });
-      const events = pending.split(/\r?\n\r?\n/);
-      pending = events.pop() || '';
-      for (const event of events) {
-        const data = event.split(/\r?\n/).find((line) => line.startsWith('data:'))?.slice(5).trim();
-        if (!data || data === '[DONE]') continue;
-        const payload = JSON.parse(data) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }> };
-        const delta = payload.candidates?.[0]?.content?.parts?.filter((part) => !part.thought).map((part) => part.text || '').join('');
-        if (delta) emit(delta);
+    const controller = new AbortController();
+    const timeoutMs = params.timeoutMs ?? 30_000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        clearTimeout(timeoutId);
+        controller.abort();
+      } else {
+        params.signal.addEventListener('abort', onExternalAbort, { once: true });
       }
-      if (done) break;
     }
-    const tail = splitter.flush();
-    if (tail) params.onSentence(tail);
-    return cleanVoiceText(fullText);
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-goog-api-key': params.apiKey.trim() },
+        body: JSON.stringify({
+          contents,
+          systemInstruction: { parts: [{ text: GEMINI_VOICE_SYSTEM_INSTRUCTION }] },
+          generationConfig: {
+            temperature: GEMINI_VOICE_CONFIG.temperature,
+            topP: GEMINI_VOICE_CONFIG.topP,
+            topK: GEMINI_VOICE_CONFIG.topK,
+            maxOutputTokens: GEMINI_VOICE_CONFIG.maxOutputTokens,
+          },
+          // No tools are declared: search, code execution, and function calling are disabled.
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        const safeDetail = SensitiveDataRedactor.redactString(detail).slice(0, 240);
+        throw new Error(`Gemini streaming request failed (${response.status}): ${safeDetail}`);
+      }
+      if (!response.body) throw new Error('Gemini did not return a streaming response body.');
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const splitter = new SentenceSplitter();
+      let pending = '';
+      let fullText = '';
+      let streamFinished = false;
+      const emit = (delta: string) => {
+        fullText += delta;
+        for (const sentence of splitter.push(delta)) params.onSentence(sentence);
+      };
+      const processSseEvent = (eventText: string) => {
+        const dataLines = eventText
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).replace(/^ /, ''));
+        if (dataLines.length === 0) return;
+        const data = dataLines.join('\n').trim();
+        if (!data || data === '[DONE]') return;
+        const payload = JSON.parse(data) as {
+          error?: { message?: string };
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+        };
+        if (payload.error?.message) {
+          throw new Error(SensitiveDataRedactor.redactString(payload.error.message));
+        }
+        const delta = payload.candidates?.[0]?.content?.parts
+          ?.filter((part) => !part.thought)
+          .map((part) => part.text || '')
+          .join('');
+        if (delta) emit(delta);
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          pending += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+          const events = pending.split(/\r?\n\r?\n/);
+          pending = events.pop() || '';
+          for (const event of events) {
+            processSseEvent(event);
+          }
+          if (done) {
+            if (pending.trim().length > 0) {
+              processSseEvent(pending);
+              pending = '';
+            }
+            streamFinished = true;
+            break;
+          }
+        }
+      } finally {
+        if (!streamFinished) {
+          await reader.cancel().catch(() => {});
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore if already released
+        }
+      }
+      const tail = splitter.flush();
+      if (tail) params.onSentence(tail);
+      return cleanVoiceText(fullText);
+    } finally {
+      clearTimeout(timeoutId);
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   }
 }

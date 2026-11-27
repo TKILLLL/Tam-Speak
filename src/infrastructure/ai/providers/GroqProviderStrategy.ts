@@ -12,21 +12,49 @@ export class GroqProviderStrategy implements IAIProviderStrategy {
     apiKey: string;
     temperature?: number;
     jsonMode?: boolean;
+    maxOutputTokens?: number;
+    timeoutMs?: number;
   }): Promise<string> {
-    const { systemPrompt, messages, apiKey, temperature = 0.7, jsonMode = false } = params;
+    const {
+      systemPrompt,
+      messages,
+      apiKey,
+      temperature = 0.7,
+      jsonMode = false,
+      maxOutputTokens = 2048,
+      timeoutMs = 20_000,
+    } = params;
+
+    if (!apiKey || !apiKey.trim()) {
+      const fatalErr = new Error('Groq API Key is required.');
+      (fatalErr as any).isFatalAuthOrClientError = true;
+      throw fatalErr;
+    }
+
+    const sanitizedMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
+    for (const msg of messages) {
+      const text = msg.content?.trim() || '';
+      if (!text && msg.inlineData) {
+        const unsupportedErr = new Error('Groq provider does not support inline audio payloads.');
+        (unsupportedErr as any).isFatalAuthOrClientError = true;
+        throw unsupportedErr;
+      }
+      if (!text) continue;
+      sanitizedMessages.push({ role: msg.role, content: msg.content });
+    }
 
     const url = 'https://api.groq.com/openai/v1/chat/completions';
 
     const fullMessages = [
-      { role: 'system', content: systemPrompt },
-      ...messages,
+      { role: 'system' as const, content: systemPrompt },
+      ...sanitizedMessages,
     ];
 
     const requestBody: Record<string, unknown> = {
       model: this.modelName,
       messages: fullMessages,
       temperature,
-      max_tokens: 2048,
+      max_tokens: maxOutputTokens,
     };
 
     if (jsonMode) {
@@ -34,7 +62,7 @@ export class GroqProviderStrategy implements IAIProviderStrategy {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20_000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const response = await fetch(url, {
@@ -50,7 +78,11 @@ export class GroqProviderStrategy implements IAIProviderStrategy {
       if (!response.ok) {
         const errorText = await response.text();
         const redacted = SensitiveDataRedactor.redactString(errorText);
-        throw new Error(`Groq API Error [${response.status} ${response.statusText}]: ${redacted}`);
+        const err = new Error(`Groq API Error [${response.status} ${response.statusText}]: ${redacted}`);
+        if (response.status === 400 || response.status === 401 || response.status === 403) {
+          (err as any).isFatalAuthOrClientError = true;
+        }
+        throw err;
       }
 
       const json = (await response.json()) as {

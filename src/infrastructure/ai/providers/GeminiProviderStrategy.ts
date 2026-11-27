@@ -27,6 +27,12 @@ export class GeminiProviderStrategy implements IAIProviderStrategy {
       timeoutMs = 12_000,
     } = params;
 
+    if (!apiKey || !apiKey.trim()) {
+      const fatalErr = new Error('Chưa cấu hình Google Gemini API Key.');
+      (fatalErr as any).isFatalAuthOrClientError = true;
+      throw fatalErr;
+    }
+
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.modelName}:generateContent`;
 
     // Standardize multi-turn conversation format with strict user-first alternation
@@ -72,7 +78,9 @@ export class GeminiProviderStrategy implements IAIProviderStrategy {
         }
 
         if (response.status === 400) {
-          throw new Error(`Gemini API Error [HTTP 400] on model ${this.modelName}: ${redactedError}`);
+          const fatalErr = new Error(`Gemini API Error [HTTP 400] on model ${this.modelName}: ${redactedError}`);
+          (fatalErr as any).isFatalAuthOrClientError = true;
+          throw fatalErr;
         }
 
         const retryDelay = redactedError.match(/"retryDelay"\s*:\s*"([^"]+)"/i)?.[1];

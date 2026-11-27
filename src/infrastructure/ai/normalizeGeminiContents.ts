@@ -25,14 +25,36 @@ export interface InputChatMessage {
   inlineData?: { mimeType: string; data: string };
 }
 
+function hasValidInlineData(
+  inlineData?: { mimeType: string; data: string }
+): inlineData is { mimeType: string; data: string } {
+  return Boolean(inlineData && inlineData.mimeType?.trim() && inlineData.data?.trim());
+}
+
+function buildMessageParts(text: string, inlineData?: { mimeType: string; data: string }): GeminiContentPart[] {
+  const parts: GeminiContentPart[] = [];
+  if (text) {
+    parts.push({ text });
+  }
+  if (hasValidInlineData(inlineData)) {
+    parts.push({
+      inlineData: {
+        mimeType: inlineData.mimeType.split(';')[0]?.trim() || 'audio/webm',
+        data: inlineData.data.trim(),
+      },
+    });
+  }
+  return parts;
+}
+
 export function normalizeGeminiContents(messages: readonly InputChatMessage[]): GeminiContent[] {
   // 1. Filter out system messages and blank utterances
   const validMessages = messages
-    .filter((m) => m.role !== 'system' && (m.content.trim().length > 0 || Boolean(m.inlineData)))
+    .filter((m) => m.role !== 'system' && (m.content.trim().length > 0 || hasValidInlineData(m.inlineData)))
     .map((m) => ({
       role: (m.role === 'assistant' || m.role === 'model' ? 'model' : 'user') as 'user' | 'model',
       text: m.content.trim(),
-      inlineData: m.inlineData,
+      inlineData: hasValidInlineData(m.inlineData) ? m.inlineData : undefined,
     }));
 
   if (validMessages.length === 0) {
@@ -42,6 +64,9 @@ export function normalizeGeminiContents(messages: readonly InputChatMessage[]): 
   const normalized: GeminiContent[] = [];
 
   for (const msg of validMessages) {
+    const parts = buildMessageParts(msg.text, msg.inlineData);
+    if (parts.length === 0) continue;
+
     if (normalized.length === 0) {
       if (msg.role === 'model') {
         // Multi-turn Gemini rule: First turn MUST be 'user'
@@ -51,24 +76,23 @@ export function normalizeGeminiContents(messages: readonly InputChatMessage[]): 
         });
         normalized.push({
           role: 'model',
-          parts: [{ text: msg.text }],
+          parts,
         });
       } else {
         normalized.push({
           role: 'user',
-          parts: [{ text: msg.text }, ...(msg.inlineData ? [{ inlineData: msg.inlineData }] : [])],
+          parts,
         });
       }
     } else {
       const last = normalized[normalized.length - 1]!;
       if (last.role === msg.role) {
         // Consecutive turns with the exact same role: merge to preserve strict alternation
-        if (msg.text) last.parts.push({ text: msg.text });
-        if (msg.inlineData) last.parts.push({ inlineData: msg.inlineData });
+        last.parts.push(...parts);
       } else {
         normalized.push({
           role: msg.role,
-          parts: [{ text: msg.text }, ...(msg.inlineData ? [{ inlineData: msg.inlineData }] : [])],
+          parts,
         });
       }
     }

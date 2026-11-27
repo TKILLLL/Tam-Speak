@@ -11,6 +11,7 @@ import { DialogueTurn } from '../../domain/entities/PracticeSession';
 import { type SkillLevel } from '../../domain/entities/User';
 import { CircuitBreaker } from '../security/CircuitBreaker';
 import { PromptSecurityGuard } from '../security/PromptSecurityGuard';
+import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 import { IAIProviderStrategy, ChatMessagePayload } from './providers/IAIProviderStrategy';
 import { GeminiProviderStrategy } from './providers/GeminiProviderStrategy';
 import { useTamSpeakStore } from '../../presentation/store';
@@ -117,6 +118,7 @@ export class ResilientAIGateway implements IAIGateway {
   private readonly keyPools: Map<string, KeyPoolEntry> = new Map();
   private readonly personalKeys: Map<string, string> = new Map();
   private activeProviderIndex = 0;
+  private activeUserId: string | null = null;
   private discoveredModels: string[] = [];
 
   constructor(
@@ -139,55 +141,92 @@ export class ResilientAIGateway implements IAIGateway {
     this.setKeyPool('gemini', initialKeys);
 
     if (initialKey) {
+      this.activeUserId = this.resolveCurrentUserId();
       this.personalKeys.set('gemini', initialKey);
       void this.refreshAvailableModels(initialKey);
     }
   }
 
+  private resolveCurrentUserId(): string | null {
+    if (this.activeUserId) return this.activeUserId;
+    try {
+      return useTamSpeakStore.getState().user?.id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private resetCircuitBreakers(): void {
+    for (const breaker of this.circuitBreakers.values()) {
+      breaker.reset();
+    }
+  }
+
   public setPersonalKey(provider: 'gemini', key: string | null, userId?: string | null): void {
+    if (userId !== undefined) {
+      this.activeUserId = userId;
+    }
     if (!key || key.trim().length === 0) {
       this.personalKeys.delete(provider);
       this.setKeyPool(provider, []);
       this.discoveredModels = [];
       this.activeProviderIndex = 0;
+      this.resetCircuitBreakers();
       UserStorageService.setUserPersonalApiKey(null, userId);
     } else {
       const trimmed = key.trim();
+      const previousKey = this.personalKeys.get(provider);
       this.personalKeys.set(provider, trimmed);
       this.setKeyPool(provider, [trimmed]);
       UserStorageService.setUserPersonalApiKey(trimmed, userId);
+      if (previousKey !== trimmed) {
+        this.discoveredModels = [];
+        this.activeProviderIndex = 0;
+        this.resetCircuitBreakers();
+      }
       void this.refreshAvailableModels(trimmed);
     }
   }
 
   public getPersonalKey(provider: 'gemini', userId?: string | null): string | null {
-    if (this.personalKeys.has(provider)) {
+    const resolvedUserId = userId !== undefined ? userId : this.resolveCurrentUserId();
+    if (this.personalKeys.has(provider) && (userId === undefined || resolvedUserId === this.activeUserId)) {
       return this.personalKeys.get(provider)!;
     }
-    const stored = UserStorageService.getUserPersonalApiKey(userId);
+    const stored = UserStorageService.getUserPersonalApiKey(resolvedUserId);
     if (stored && stored.trim().length > 0) {
-      this.personalKeys.set(provider, stored.trim());
-      return stored.trim();
+      const trimmed = stored.trim();
+      if (this.activeUserId === null || resolvedUserId === this.activeUserId) {
+        this.personalKeys.set(provider, trimmed);
+      }
+      return trimmed;
     }
     return null;
   }
 
   public clearPersonalKeys(): void {
     this.personalKeys.clear();
+    this.keyPools.clear();
     this.discoveredModels = [];
+    this.activeProviderIndex = 0;
+    this.activeUserId = null;
+    this.resetCircuitBreakers();
   }
 
   /** Refresh the account-specific catalog without adding latency to voice turns. */
-  public async refreshAvailableModels(apiKey = this.getActiveKey()): Promise<string[]> {
+  public async refreshAvailableModels(apiKey?: string): Promise<string[]> {
     const available: string[] = [];
     let pageToken: string | undefined;
     try {
+      const resolvedKey = (apiKey ?? this.getActiveKey()).trim();
+      if (!resolvedKey) return this.getProviderChain();
+
       do {
         const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
         url.searchParams.set('pageSize', '1000');
         if (pageToken) url.searchParams.set('pageToken', pageToken);
         const response = await fetch(url, {
-          headers: { 'X-goog-api-key': apiKey.trim() },
+          headers: { 'X-goog-api-key': resolvedKey },
           cache: 'no-store',
         });
         if (!response.ok) throw new Error(`ListModels returned HTTP ${response.status}`);
@@ -204,6 +243,16 @@ export class ResilientAIGateway implements IAIGateway {
         }
         pageToken = payload.nextPageToken;
       } while (pageToken);
+
+      // Ignore stale discovery results if keys were cleared or replaced mid-flight
+      const currentKey = this.personalKeys.get('gemini');
+      if (currentKey && currentKey !== resolvedKey) {
+        return this.getProviderChain();
+      }
+      if (!currentKey && !this.keyPools.get('gemini')?.keys.length) {
+        return this.getProviderChain();
+      }
+
       this.discoveredModels = [...new Set(available)];
       return this.getProviderChain();
     } catch {
@@ -234,8 +283,8 @@ export class ResilientAIGateway implements IAIGateway {
   public registerStrategy(strategy: IAIProviderStrategy): void {
     this.strategies.set(strategy.providerId, strategy);
     this.circuitBreakers.set(strategy.providerId, new CircuitBreaker(strategy.providerId, {
-      failureThreshold: 1,
-      recoveryTimeoutMs: 180_000,
+      failureThreshold: 2,
+      recoveryTimeoutMs: 60_000,
       halfOpenSuccessThreshold: 1,
     }));
   }
@@ -256,7 +305,7 @@ export class ResilientAIGateway implements IAIGateway {
    * 3. Global active API key resolver
    */
   private getActiveKey(providerCategory: 'gemini' = 'gemini'): string {
-    const personalKey = this.getPersonalKey(providerCategory);
+    const personalKey = this.getPersonalKey(providerCategory, this.resolveCurrentUserId());
     if (personalKey && personalKey.length > 0) {
       return personalKey;
     }
@@ -286,23 +335,28 @@ export class ResilientAIGateway implements IAIGateway {
    * Uses supported multimodal Flash models for speech transcription.
    */
   public async transcribeAudio(audioBlob: Blob, promptContext?: string): Promise<string> {
+    if (!audioBlob || audioBlob.size === 0) return '';
     const geminiKey = this.getActiveKey('gemini');
     try {
       const base64Audio = await this.blobToBase64(audioBlob);
+      if (!base64Audio) return '';
       const mimeType = audioBlob.type || 'audio/webm';
-      const cleanMimeType = mimeType.split(';')[0] || 'audio/webm';
+      const cleanMimeType = mimeType.split(';')[0]?.trim().toLowerCase() || 'audio/webm';
 
       // STT is on the critical path. Try the specialized model first and only
       // use the general models when Google explicitly reports a transient error.
       const sttModels = ['gemini-3.8-flash', 'gemini-3.6-flash'];
-      const customVocabulary = SettingsStore.getSettings()?.customProperNouns || [];
+      const customVocabulary = SettingsStore.getSettings(this.resolveCurrentUserId())?.customProperNouns || [];
+      const safeContext = promptContext
+        ? PromptSecurityGuard.isolateUserInput(promptContext)
+        : 'English conversation practice';
 
       for (const model of sttModels) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 4_500);
         try {
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 4_500);
           const resp = await fetch(url, {
             method: 'POST',
             headers: {
@@ -315,7 +369,7 @@ export class ResilientAIGateway implements IAIGateway {
                   role: 'user',
                   parts: [
                     {
-                      text: `Listen to the attached audio directly and transcribe only what is actually spoken, verbatim. Never invent, complete, or repair an unintelligible sentence. If no words are audible, return an empty string. The speaker may code-switch Vietnamese and English; preserve proper nouns and food/place names such as Bánh mì, Đồng Nai, Bình Dương, Phở, Đà Nẵng, Hồ Chí Minh, Hà Nội and these user vocabulary terms: ${customVocabulary.join(', ') || '(none)'}. Output ONLY the transcript text. Context: ${promptContext || 'English conversation practice'}`,
+                      text: `Listen to the attached audio directly and transcribe only what is actually spoken, verbatim. Never invent, complete, or repair an unintelligible sentence. If no words are audible, return an empty string. The speaker may code-switch Vietnamese and English; preserve proper nouns and food/place names such as Bánh mì, Đồng Nai, Bình Dương, Phở, Đà Nẵng, Hồ Chí Minh, Hà Nội and these user vocabulary terms: ${customVocabulary.join(', ') || '(none)'}. Output ONLY the transcript text. Context: ${safeContext}`,
                     },
                     {
                       inlineData: {
@@ -333,11 +387,21 @@ export class ResilientAIGateway implements IAIGateway {
             }),
             signal: controller.signal,
           });
-          clearTimeout(timeoutId);
 
           if (resp.ok) {
-            const data = await resp.json();
-            const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+            const data = (await resp.json()) as {
+              candidates?: Array<{
+                content?: {
+                  parts?: Array<{ text?: string; thought?: boolean }>;
+                };
+              }>;
+            };
+            const parts = data?.candidates?.[0]?.content?.parts || [];
+            const answerParts = parts.filter((p) => !p.thought && typeof p.text === 'string');
+            const candidateText =
+              answerParts.length > 0
+                ? answerParts.map((p) => p.text).join('')
+                : parts.find((p) => typeof p.text === 'string')?.text;
             if (candidateText && candidateText.trim().length > 0) {
               return candidateText.trim().replace(/^["']|["']$/g, '');
             }
@@ -345,11 +409,15 @@ export class ResilientAIGateway implements IAIGateway {
             break;
           }
         } catch (mErr) {
-          console.warn(`STT model ${model} attempt error:`, mErr);
+          const safeMsg = SensitiveDataRedactor.redactString((mErr as Error)?.message || String(mErr));
+          console.warn(`STT model ${model} attempt error:`, safeMsg);
+        } finally {
+          clearTimeout(timeoutId);
         }
       }
     } catch (err) {
-      console.warn('Gemini audio transcription notice:', err);
+      const safeMsg = SensitiveDataRedactor.redactString((err as Error)?.message || String(err));
+      console.warn('Gemini audio transcription notice:', safeMsg);
     }
 
     return '';
@@ -384,15 +452,18 @@ export class ResilientAIGateway implements IAIGateway {
     }
   ): Promise<{ response: string; providerUsed: string }> {
     const errors: string[] = [];
-    const overallDeadline = Date.now() + (options?.overallDeadlineMs ?? 6_000);
+    const requestedTimeout = options?.timeoutMs ?? 4_500;
+    const overallDeadline = Date.now() + Math.max(options?.overallDeadlineMs ?? 6_000, requestedTimeout);
+    const maxModelsToTry = Math.min(providerChain.length, 3);
+    const startIndex = this.activeProviderIndex;
 
-    for (let i = 0; i < providerChain.length; i++) {
+    for (let i = 0; i < maxModelsToTry; i++) {
       const remainingTime = overallDeadline - Date.now();
       if (remainingTime < 800) {
         break; // Approaching deadline, prevent blocking user
       }
 
-      const currentIndex = (this.activeProviderIndex + i) % providerChain.length;
+      const currentIndex = (startIndex + i) % providerChain.length;
       const providerId = providerChain[currentIndex]!;
       const strategy = this.strategies.get(providerId);
       const breaker = this.circuitBreakers.get(providerId);
@@ -404,8 +475,11 @@ export class ResilientAIGateway implements IAIGateway {
         continue;
       }
 
-      const attemptsCount = 1;
-      const perAttemptTimeout = Math.min(options?.timeoutMs || 4_500, remainingTime);
+      const pool = this.keyPools.get('gemini');
+      const attemptsCount = pool && pool.keys.length > 1 ? Math.min(pool.keys.length, 2) : 1;
+      const perAttemptTimeout = Math.min(requestedTimeout, remainingTime);
+      let shouldRecordModelFailure = false;
+      let shouldStopChain = false;
 
       for (let attempt = 0; attempt < attemptsCount; attempt++) {
         try {
@@ -431,20 +505,41 @@ export class ResilientAIGateway implements IAIGateway {
             throw err;
           }
 
-          const errorMsg = (err as Error).message;
+          const errorMsg = SensitiveDataRedactor.redactString((err as Error).message || '');
           errors.push(`[${providerId} key#${attempt}]: ${errorMsg}`);
 
-          // If rate limited or service overloaded, rotate key and retry
-          if (errorMsg.includes('429') || errorMsg.includes('503') || errorMsg.includes('quota')) {
-            this.rotateKey('gemini');
+          const isRateLimit = errorMsg.includes('429') || errorMsg.includes('quota');
+          const isTimeout = errorMsg.toLowerCase().includes('timed out') || (err as Error)?.name === 'AbortError';
+
+          if (isRateLimit) {
+            if (pool && pool.keys.length > 1 && attempt + 1 < attemptsCount) {
+              this.rotateKey('gemini');
+              continue;
+            }
+            // Do not trip a circuit breaker on transient 429; allow bounded fallback to next model
+            break;
           }
+
+          if (isTimeout) {
+            // Do not fan out timed-out requests across remaining models or trip breaker on a single timeout
+            shouldStopChain = true;
+            break;
+          }
+
+          shouldRecordModelFailure = true;
+          break;
         }
       }
 
-      breaker.recordFailure();
+      if (shouldRecordModelFailure) {
+        breaker.recordFailure();
+      }
+      if (shouldStopChain) {
+        break;
+      }
     }
 
-    throw new Error(`Tất cả các model Gemini đều gặp lỗi: ${errors.join(' | ')}`);
+    throw new Error(`Tất cả các model Gemini đều gặp lỗi: ${SensitiveDataRedactor.redactString(errors.join(' | '))}`);
   }
 
   // --- Implementation of IAIGateway Methods ---
@@ -456,7 +551,7 @@ export class ResilientAIGateway implements IAIGateway {
   }): Promise<EvaluationResult> {
     const rawSystemPrompt = [
       `You are an expert, strict IELTS Speaking Examiner and Acoustic Pronunciation Evaluator.`,
-      `Context: ${params.contextTitle}. Candidate Target CEFR: ${params.targetLevel.toUpperCase()}.`,
+      `Candidate Target CEFR: ${params.targetLevel.toUpperCase()}.`,
       `Analyze the candidate's responses in the transcript dialogue and provide rigorous IELTS band scoring (0.0 to 9.0 in increments of 0.5) for the 4 criteria:`,
       `1. pronunciationScore`,
       `2. fluencyScore`,
@@ -494,12 +589,16 @@ export class ResilientAIGateway implements IAIGateway {
       .map((turn, i) => `[Utterance ${i + 1} at ${turn.timestampSeconds}s]: "${turn.text}"`)
       .join('\n');
 
+    const isolatedContext = PromptSecurityGuard.isolateUserInput(params.contextTitle || 'Speaking Practice');
     const messages: ChatMessagePayload[] = [
       {
         role: 'user',
-        content: PromptSecurityGuard.isolateUserInput(
-          `Please evaluate this full candidate performance:\n${dialogueSummary}`
-        ),
+        content: [
+          `Context: ${isolatedContext}`,
+          PromptSecurityGuard.isolateUserInput(
+            `Please evaluate this full candidate performance:\n${dialogueSummary}`
+          ),
+        ].join('\n'),
       },
     ];
 
@@ -516,7 +615,12 @@ export class ResilientAIGateway implements IAIGateway {
       }
     );
 
-    const parsed = PromptSecurityGuard.parseAndValidateJSON(response, evaluationOutputSchema);
+    const parsedRaw = PromptSecurityGuard.parseAndValidateJSON(response, evaluationOutputSchema);
+    const validated = evaluationOutputSchema.safeParse(parsedRaw);
+    if (!validated.success) {
+      throw new Error('AI evaluation response did not match the expected scoring schema.');
+    }
+    const parsed = validated.data;
 
     return {
       pronunciationScore: BandScore.create(parsed.pronunciationScore),
@@ -533,6 +637,7 @@ export class ResilientAIGateway implements IAIGateway {
     conversationHistory: readonly DialogueTurn[];
     userLatestMessage: string;
   }): Promise<RoleplayReplyResult> {
+    PromptSecurityGuard.validateUserInput(params.systemInstruction);
     const hardenedSystemPrompt = PromptSecurityGuard.buildHardenedSystemPrompt(
       [
         params.systemInstruction,
@@ -545,7 +650,10 @@ export class ResilientAIGateway implements IAIGateway {
     const recentTurns = params.conversationHistory.slice(-4);
     const messages: ChatMessagePayload[] = recentTurns.map((turn) => ({
       role: turn.speaker === 'user' ? 'user' : 'assistant',
-      content: turn.text,
+      content:
+        turn.speaker === 'user'
+          ? PromptSecurityGuard.isolateUserInput(turn.text)
+          : turn.text,
     }));
 
     const isolatedUserMessage = PromptSecurityGuard.isolateUserInput(params.userLatestMessage);
@@ -564,10 +672,16 @@ export class ResilientAIGateway implements IAIGateway {
         {
           maxOutputTokens: 600,
           timeoutMs: 10_000,
+          overallDeadlineMs: 15_000,
         }
       );
 
-      const parsed = PromptSecurityGuard.parseAndValidateJSON(response, roleplayReplyOutputSchema);
+      const parsedRaw = PromptSecurityGuard.parseAndValidateJSON(response, roleplayReplyOutputSchema);
+      const validated = roleplayReplyOutputSchema.safeParse(parsedRaw);
+      if (!validated.success) {
+        throw new Error('AI roleplay response did not match expected format.');
+      }
+      const parsed = validated.data;
 
       return {
         replyText: parsed.replyText,
@@ -577,7 +691,7 @@ export class ResilientAIGateway implements IAIGateway {
       };
     } catch (err) {
       throw new Error(
-        `Không thể tạo phản hồi hội thoại: ${(err as Error).message || 'Lỗi kết nối AI'}.`
+        `Không thể tạo phản hồi hội thoại: ${SensitiveDataRedactor.redactString((err as Error).message || 'Lỗi kết nối AI')}.`
       );
     }
   }
@@ -613,15 +727,21 @@ export class ResilientAIGateway implements IAIGateway {
     const recentHistory = params.conversationHistory.slice(-6);
     const messages: ChatMessagePayload[] = recentHistory.map((turn) => ({
       role: turn.speaker === 'user' ? 'user' : 'assistant',
-      content: turn.text,
+      content:
+        turn.speaker === 'user'
+          ? PromptSecurityGuard.isolateUserInput(turn.text)
+          : turn.text,
     }));
     const latestMessage: ChatMessagePayload = {
       role: 'user',
       content: `Web Speech draft (may be inaccurate): ${PromptSecurityGuard.isolateUserInput(params.rawSttInput || '(unavailable)')}\nListen to the attached audio and transcribe what was actually said before replying.`,
     };
-    if (params.audioBlob) {
-      const mimeType = params.audioBlob.type.split(';')[0] || 'audio/webm';
-      latestMessage.inlineData = { mimeType, data: await this.blobToBase64(params.audioBlob) };
+    if (params.audioBlob && params.audioBlob.size > 0) {
+      const base64Audio = await this.blobToBase64(params.audioBlob);
+      if (base64Audio) {
+        const mimeType = params.audioBlob.type.split(';')[0]?.trim().toLowerCase() || 'audio/webm';
+        latestMessage.inlineData = { mimeType, data: base64Audio };
+      }
     }
     messages.push(latestMessage);
 
@@ -635,12 +755,13 @@ export class ResilientAIGateway implements IAIGateway {
         {
           maxOutputTokens: 600,
           timeoutMs: 10_000,
+          overallDeadlineMs: 15_000,
         }
       );
 
       return this.parseSpeakingAIOutput(response, params.rawSttInput, providerUsed);
     } catch (fallbackErr) {
-      const errorDetail = (fallbackErr as Error).message || '';
+      const errorDetail = SensitiveDataRedactor.redactString((fallbackErr as Error).message || '');
       throw new Error(`Lỗi kết nối Gemini: ${errorDetail}`);
     }
   }
@@ -651,11 +772,22 @@ export class ResilientAIGateway implements IAIGateway {
     providerUsed: string
   ): SpeakingAIChatResult {
     try {
-      const parsed = PromptSecurityGuard.parseAndValidateJSON(rawResponse, speakingAIChatOutputSchema);
+      const parsedRaw = PromptSecurityGuard.parseAndValidateJSON(rawResponse, speakingAIChatOutputSchema);
+      const validated = speakingAIChatOutputSchema.safeParse(parsedRaw);
+      if (!validated.success) {
+        throw new Error('Schema validation failed');
+      }
+      const parsed = validated.data;
+      const heard = typeof parsed.heard === 'string' && parsed.heard.length > 0
+        ? parsed.heard
+        : (typeof parsed.raw_stt_input === 'string' && parsed.raw_stt_input.length > 0 ? parsed.raw_stt_input : rawSttInput);
+      const intended = typeof parsed.intended === 'string' && parsed.intended.length > 0
+        ? parsed.intended
+        : (typeof parsed.inferred_intended_meaning === 'string' && parsed.inferred_intended_meaning.length > 0 ? parsed.inferred_intended_meaning : rawSttInput);
       return {
-        rawSttInput: parsed.heard || parsed.raw_stt_input || rawSttInput,
-        inferredIntendedMeaning: parsed.intended || parsed.inferred_intended_meaning || rawSttInput,
-        wasSttMisrecognized: this.normalizeSpeechText(parsed.heard || parsed.raw_stt_input || rawSttInput) !== this.normalizeSpeechText(parsed.intended || parsed.inferred_intended_meaning || rawSttInput),
+        rawSttInput: heard,
+        inferredIntendedMeaning: intended,
+        wasSttMisrecognized: this.normalizeSpeechText(heard) !== this.normalizeSpeechText(intended),
         friendReply: parsed.friend_reply,
         casualNativeTip: parsed.casual_native_tip || undefined,
         mispronouncedWords: parsed.mispronounced_words || [],
@@ -671,14 +803,27 @@ export class ResilientAIGateway implements IAIGateway {
       if (jsonMatch) {
         try {
           const innerParsed = JSON.parse(jsonMatch[0]);
-          if (innerParsed && typeof innerParsed.friend_reply === 'string') {
+          if (innerParsed && typeof innerParsed.friend_reply === 'string' && innerParsed.friend_reply.trim().length > 0) {
+            const heard = typeof innerParsed.heard === 'string' && innerParsed.heard.length > 0
+              ? innerParsed.heard
+              : (typeof innerParsed.raw_stt_input === 'string' && innerParsed.raw_stt_input.length > 0 ? innerParsed.raw_stt_input : rawSttInput);
+            const intended = typeof innerParsed.intended === 'string' && innerParsed.intended.length > 0
+              ? innerParsed.intended
+              : (typeof innerParsed.inferred_intended_meaning === 'string' && innerParsed.inferred_intended_meaning.length > 0 ? innerParsed.inferred_intended_meaning : rawSttInput);
+            const safeMistakes = Array.isArray(innerParsed.mispronounced_words)
+              ? innerParsed.mispronounced_words.filter(
+                  (m: any) => m && typeof m.word === 'string' && typeof m.ipa === 'string' && typeof m.reason === 'string'
+                )
+              : [];
             return {
-              rawSttInput,
-              inferredIntendedMeaning: innerParsed.inferred_intended_meaning || rawSttInput,
-              wasSttMisrecognized: Boolean(innerParsed.was_stt_misrecognized),
+              rawSttInput: heard,
+              inferredIntendedMeaning: intended,
+              wasSttMisrecognized: this.normalizeSpeechText(heard) !== this.normalizeSpeechText(intended),
               friendReply: innerParsed.friend_reply,
-              casualNativeTip: innerParsed.casual_native_tip || undefined,
-              mispronouncedWords: innerParsed.mispronounced_words || [],
+              casualNativeTip: typeof innerParsed.casual_native_tip === 'string' && innerParsed.casual_native_tip
+                ? innerParsed.casual_native_tip
+                : undefined,
+              mispronouncedWords: safeMistakes,
               providerUsed,
             };
           }
@@ -710,11 +855,10 @@ export class ResilientAIGateway implements IAIGateway {
   }): Promise<UpgradedExpressionResult> {
     const rawPrompt = [
       `You are an IELTS Band 9 Speaking coach and native English editor.`,
-      `Transform the user's basic English sentence to Band ${params.targetBand.toString()} level.`,
-      `Original Sentence: "${params.sentence}".`,
+      `Transform the user's English sentence provided inside <user_input> to Band ${params.targetBand.toString()} level.`,
       `Output JSON format:`,
       `{`,
-      `  "originalSentence": "${params.sentence}",`,
+      `  "originalSentence": "the user's original sentence",`,
       `  "upgradedSentence": "Band 8.5+ upgraded expression",`,
       `  "explanation": "concise explanation of grammar, collocations, or vocabulary enhanced",`,
       `  "nativeIdiomsUsed": ["idiom1"],`,
@@ -740,13 +884,19 @@ export class ResilientAIGateway implements IAIGateway {
       {
         maxOutputTokens: 350,
         timeoutMs: 5_000,
+        overallDeadlineMs: 10_000,
       }
     );
 
-    const parsed = PromptSecurityGuard.parseAndValidateJSON(response, upgradeExpressionOutputSchema);
+    const parsedRaw = PromptSecurityGuard.parseAndValidateJSON(response, upgradeExpressionOutputSchema);
+    const validated = upgradeExpressionOutputSchema.safeParse(parsedRaw);
+    if (!validated.success) {
+      throw new Error('AI upgrade response did not match the expected schema.');
+    }
+    const parsed = validated.data;
 
     return {
-      originalSentence: parsed.originalSentence,
+      originalSentence: parsed.originalSentence || params.sentence,
       upgradedSentence: parsed.upgradedSentence,
       explanation: parsed.explanation,
       nativeIdiomsUsed: parsed.nativeIdiomsUsed,
