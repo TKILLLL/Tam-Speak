@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Play, Pause, Eye, EyeOff, Volume2 } from 'lucide-react';
 import { useTamSpeakStore } from '../../store';
 import { container } from '../../../di/DIContainer';
@@ -22,6 +22,23 @@ export const InteractiveTranscriptBox: React.FC = () => {
   const [selectedWord, setSelectedWord] = useState<string | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const textContainerRef = useRef<HTMLDivElement>(null);
+  const isPlayingReplayRef = useRef(false);
+  isPlayingReplayRef.current = isPlayingReplay;
+
+  // Keep replay toggle in sync if TTS is stopped externally or orbState leaves 'speaking'
+  useEffect(() => {
+    if (orbState !== 'speaking' && isPlayingReplay) {
+      setIsPlayingReplay(false);
+    }
+  }, [orbState, isPlayingReplay]);
+
+  useEffect(() => {
+    return () => {
+      if (isPlayingReplayRef.current) {
+        container.speechTTSEngine.stop();
+      }
+    };
+  }, []);
 
   const handleReplay = () => {
     if (isPlayingReplay) {
@@ -29,6 +46,7 @@ export const InteractiveTranscriptBox: React.FC = () => {
       setIsPlayingReplay(false);
       setOrbState('idle');
     } else {
+      if (!textToDisplay || !textToDisplay.trim()) return;
       setIsPlayingReplay(true);
       setOrbState('speaking');
       container.speechTTSEngine.speak(textToDisplay, {

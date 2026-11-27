@@ -72,6 +72,7 @@ export const RawDataStudioView: React.FC = () => {
                 onClick={() => {
                   setTargetType('md_questions');
                   setResult(null);
+                  setErrorMsg(null);
                 }}
                 className={`p-3 rounded-2xl border text-left transition-all ${
                   targetType === 'md_questions'
@@ -90,6 +91,7 @@ export const RawDataStudioView: React.FC = () => {
                 onClick={() => {
                   setTargetType('csv_questions');
                   setResult(null);
+                  setErrorMsg(null);
                 }}
                 className={`p-3 rounded-2xl border text-left transition-all ${
                   targetType === 'csv_questions'
@@ -108,6 +110,7 @@ export const RawDataStudioView: React.FC = () => {
                 onClick={() => {
                   setTargetType('cmu_lexicon');
                   setResult(null);
+                  setErrorMsg(null);
                 }}
                 className={`p-3 rounded-2xl border text-left transition-all ${
                   targetType === 'cmu_lexicon'

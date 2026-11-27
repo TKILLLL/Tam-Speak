@@ -1,12 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import { container } from '../../../di/DIContainer';
+import { useTamSpeakStore } from '../../store';
 
 export const SpeechRateControl: React.FC = () => {
-  const [rate, setRate] = useState(() => container.speechTTSEngine.getSpeechRate());
-  useEffect(() => setRate(container.speechTTSEngine.getSpeechRate()), []);
+  const userId = useTamSpeakStore((s) => s.user?.id || null);
+  const [rate, setRate] = useState(() => container.speechTTSEngine.getSpeechRate(userId));
+  useEffect(() => {
+    setRate(container.speechTTSEngine.getSpeechRate(userId));
+  }, [userId]);
   const change = (delta: number) => {
-    const next = container.speechTTSEngine.setSpeechRate(rate + delta);
+    const next = container.speechTTSEngine.setSpeechRate(rate + delta, userId);
     setRate(next);
   };
   return (

@@ -47,6 +47,11 @@ export const PronunciationLabView: React.FC = () => {
 
   const activeCard: MistakeItem | undefined = filteredCards[currentIndex];
 
+  useEffect(() => {
+    setEvaluationResult(null);
+    setUserTranscript('');
+  }, [activeCard?.id]);
+
   const calculateLevenshteinSimilarity = (s1: string, s2: string): number => {
     const a = s1.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     const b = s2.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -180,13 +185,28 @@ export const PronunciationLabView: React.FC = () => {
     }
   };
 
+  const addModalOpenRef = useRef(addModalOpen);
+  addModalOpenRef.current = addModalOpen;
+
   useEffect(() => {
+    const isTypingOrModalOpen = (target: HTMLElement | null): boolean => {
+      if (addModalOpenRef.current || useTamSpeakStore.getState().authModalOpen) {
+        return true;
+      }
+      if (!target) return false;
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+        return true;
+      }
+      if (target.closest('[role="dialog"]') || target.closest('.modal')) {
+        return true;
+      }
+      return false;
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat) {
-        const target = e.target as HTMLElement | null;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
-          return;
-        }
+        if (isTypingOrModalOpen(e.target as HTMLElement | null)) return;
         e.preventDefault();
         startPronounceTest();
       }
@@ -194,20 +214,37 @@ export const PronunciationLabView: React.FC = () => {
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
-        const target = e.target as HTMLElement | null;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
-          return;
-        }
+        if (isTypingOrModalOpen(e.target as HTMLElement | null)) return;
         e.preventDefault();
+        stopPronounceTest();
+      }
+    };
+
+    const handleBlurOrHide = () => {
+      if (isRecordingRef.current) {
+        stopPronounceTest();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden && isRecordingRef.current) {
         stopPronounceTest();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlurOrHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlurOrHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      isRecordingRef.current = false;
+      container.speechSTTEngine.stop();
+      container.speechSTTEngine.abort();
+      container.speechTTSEngine.stop();
     };
   }, []);
 
@@ -495,7 +532,11 @@ export const PronunciationLabView: React.FC = () => {
 
         {/* Modal: Add Custom Word */}
         {addModalOpen && (
-          <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4"
+          >
             <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-xl border border-slate-200 space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <h3 className="text-sm font-bold text-slate-900">Add Word to Pronunciation Lab</h3>

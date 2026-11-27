@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   User,
   Mail,
@@ -10,8 +10,9 @@ import {
   Flame,
 } from 'lucide-react';
 import { useTamSpeakStore } from '../../store';
-import { supabase } from '../../../infrastructure/database/supabase/supabaseClient';
+import { supabase, isSupabaseConfigured } from '../../../infrastructure/database/supabase/supabaseClient';
 import { SkillLevel } from '../../../domain/entities/User';
+import { UserStorageService } from '../../../infrastructure/security/UserStorageService';
 
 export const ProfileView: React.FC = () => {
   const { user, setUser } = useTamSpeakStore();
@@ -30,6 +31,34 @@ export const ProfileView: React.FC = () => {
   const [changingPassword, setChangingPassword] = useState(false);
   const [passwordMessage, setPasswordMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const isMountedRef = useRef(true);
+  const profileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const passwordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (profileTimerRef.current) clearTimeout(profileTimerRef.current);
+      if (passwordTimerRef.current) clearTimeout(passwordTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setDisplayName(user?.displayName || 'Learner');
+    setTargetBand(user?.targetBand || 7.5);
+    setCurrentLevel(user?.currentLevel || 'b2');
+    const cachedProfile = UserStorageService.getUserProfile(user?.id);
+    if (
+      cachedProfile?.targetGoal &&
+      ['ielts', 'toeic', 'business', 'daily'].includes(cachedProfile.targetGoal)
+    ) {
+      setTargetGoal(cachedProfile.targetGoal);
+    } else {
+      setTargetGoal('ielts');
+    }
+  }, [user?.id, user?.displayName, user?.targetBand, user?.currentLevel]);
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
@@ -37,39 +66,65 @@ export const ProfileView: React.FC = () => {
 
     try {
       if (user) {
+        const trimmedName = displayName.trim() || 'Learner';
         const updatedUser = {
           ...user,
-          displayName: displayName.trim(),
+          displayName: trimmedName,
           targetBand,
           currentLevel,
         };
-        setUser(updatedUser);
 
-        // Update in Supabase profiles table if authenticated
-        if (user.id && user.id !== 'guest-user') {
-          await supabase
+        // Update in Supabase profiles table if configured & authenticated
+        if (isSupabaseConfigured() && user.id && user.id !== 'guest-user') {
+          const { error } = await supabase
             .from('profiles')
             .update({
-              display_name: displayName.trim(),
+              display_name: trimmedName,
               target_band: targetBand,
               current_level: currentLevel,
             })
             .eq('id', user.id);
+
+          if (error) {
+            throw new Error(error.message);
+          }
         }
+
+        setUser(updatedUser);
+        const existingCache = UserStorageService.getUserProfile(user.id) || {};
+        UserStorageService.setUserProfile({ ...existingCache, ...updatedUser, targetGoal }, user.id);
       }
 
-      setProfileMessage({ type: 'success', text: 'Thông tin hồ sơ đã được cập nhật thành công.' });
-      setTimeout(() => setProfileMessage(null), 3000);
+      if (isMountedRef.current) {
+        setProfileMessage({ type: 'success', text: 'Thông tin hồ sơ đã được cập nhật thành công.' });
+        if (profileTimerRef.current) clearTimeout(profileTimerRef.current);
+        profileTimerRef.current = setTimeout(() => {
+          profileTimerRef.current = null;
+          if (isMountedRef.current) setProfileMessage(null);
+        }, 3000);
+      }
     } catch (err) {
-      setProfileMessage({ type: 'error', text: 'Không thể cập nhật hồ sơ, vui lòng thử lại.' });
+      if (isMountedRef.current) {
+        setProfileMessage({
+          type: 'error',
+          text: (err as Error)?.message || 'Không thể cập nhật hồ sơ, vui lòng thử lại.',
+        });
+      }
     } finally {
-      setSavingProfile(false);
+      if (isMountedRef.current) {
+        setSavingProfile(false);
+      }
     }
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordMessage(null);
+
+    if (!isSupabaseConfigured()) {
+      setPasswordMessage({ type: 'error', text: 'Tính năng đổi mật khẩu yêu cầu cấu hình Supabase.' });
+      return;
+    }
 
     if (newPassword.length < 8) {
       setPasswordMessage({ type: 'error', text: 'Mật khẩu mới phải có tối thiểu 8 ký tự.' });
@@ -87,18 +142,28 @@ export const ProfileView: React.FC = () => {
         password: newPassword,
       });
 
+      if (!isMountedRef.current) return;
+
       if (error) {
         setPasswordMessage({ type: 'error', text: error.message });
       } else {
         setPasswordMessage({ type: 'success', text: 'Đổi mật khẩu thành công.' });
         setNewPassword('');
         setConfirmPassword('');
-        setTimeout(() => setPasswordMessage(null), 3000);
+        if (passwordTimerRef.current) clearTimeout(passwordTimerRef.current);
+        passwordTimerRef.current = setTimeout(() => {
+          passwordTimerRef.current = null;
+          if (isMountedRef.current) setPasswordMessage(null);
+        }, 3000);
       }
     } catch {
-      setPasswordMessage({ type: 'error', text: 'Có lỗi xảy ra khi đổi mật khẩu.' });
+      if (isMountedRef.current) {
+        setPasswordMessage({ type: 'error', text: 'Có lỗi xảy ra khi đổi mật khẩu.' });
+      }
     } finally {
-      setChangingPassword(false);
+      if (isMountedRef.current) {
+        setChangingPassword(false);
+      }
     }
   };
 
@@ -140,7 +205,7 @@ export const ProfileView: React.FC = () => {
               <span className="text-[10px] text-slate-400 block font-sans">Practice Streak</span>
               <span className="font-bold text-orange-600 flex items-center gap-1 sm:justify-end">
                 <Flame className="w-3.5 h-3.5 fill-orange-500 text-orange-500" />
-                {user?.streakDays || 1} Days
+                {user?.streakDays ?? 0} Days
               </span>
             </div>
             <div className="text-left sm:text-right border-l border-slate-200 pl-4">

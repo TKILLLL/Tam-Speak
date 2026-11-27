@@ -21,12 +21,32 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
   const [entry, setEntry] = useState<DictionaryEntry | null>(null);
   const [translatedText, setTranslatedText] = useState<string>('');
   const [saved, setSaved] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    const handleClickOutside = (e: MouseEvent) => {
+      if (tooltipRef.current && !tooltipRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [onClose]);
 
   useEffect(() => {
     let isMounted = true;
     const fetchWordInfo = async () => {
       setLoading(true);
+      setSaveFeedback(null);
+      setSaved(false);
       try {
         const cleaned = selectedText.trim().replace(/[^a-zA-Z-]/g, '');
         if (!cleaned) return;
@@ -66,15 +86,24 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
   };
 
   const handleSaveToVocabBank = async () => {
-    if (!user || !entry) return;
+    setSaveFeedback(null);
+    if (!user) {
+      setSaveFeedback('Vui lòng đăng nhập để lưu từ vựng.');
+      return;
+    }
+    const wordToSave = entry?.word || selectedText.trim().replace(/[^a-zA-Z-]/g, '');
+    if (!wordToSave) {
+      setSaveFeedback('Không tìm thấy từ hợp lệ để lưu.');
+      return;
+    }
     try {
-      const firstMeaning = entry.meanings?.[0];
+      const firstMeaning = entry?.meanings?.[0];
       await container.vocabRepository.save(
         VocabularyItem.create({
           id: `vocab-${Date.now()}`,
           userId: user.id,
-          word: entry.word,
-          ipa: entry.ipa || null,
+          word: wordToSave,
+          ipa: entry?.ipa || null,
           definitionEn: firstMeaning?.definition || 'Saved from transcript',
           definitionVi: translatedText || '',
           exampleSentence: firstMeaning?.example || null,
@@ -82,7 +111,7 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
       );
       setSaved(true);
     } catch {
-      // Handled
+      setSaveFeedback('Không thể lưu từ vựng. Vui lòng thử lại.');
     }
   };
 
@@ -139,6 +168,10 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
               <span className="text-slate-400 italic">({entry.meanings[0].partOfSpeech}) </span>
               {entry.meanings[0].definition}
             </p>
+          )}
+
+          {saveFeedback && (
+            <p className="text-[11px] text-rose-600 font-medium">{saveFeedback}</p>
           )}
 
           <div className="pt-2 flex justify-end">

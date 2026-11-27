@@ -112,6 +112,8 @@ export const SpeakingAIView: React.FC = () => {
   const isMountedRef = useRef(false);
   const lastApiCallTimestampRef = useRef<number>(0);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const retryAbortControllerRef = useRef<AbortController | null>(null);
+  const micStartTokenRef = useRef<number>(0);
   const sessionIdRef = useRef<string>(
     typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `ai-session-${Date.now()}`
   );
@@ -161,14 +163,29 @@ export const SpeakingAIView: React.FC = () => {
         });
     }
 
-    // 2. Unmount Cleanup: Stop TTS & STT, abort recordings, export mistakes, wipe ephemeral memory
+    // 2. Unmount Cleanup: Stop TTS & STT, abort recordings & streams, export mistakes, wipe ephemeral memory
     return () => {
       isMountedRef.current = false;
+      isHoldingRef.current = false;
+      micStartTokenRef.current += 1;
 
       if (vadSilenceTimerRef.current) {
         clearTimeout(vadSilenceTimerRef.current);
         vadSilenceTimerRef.current = null;
       }
+
+      if (activeAbortControllerRef.current) {
+        activeAbortControllerRef.current.abort();
+        activeAbortControllerRef.current = null;
+      }
+      if (retryAbortControllerRef.current) {
+        retryAbortControllerRef.current.abort();
+        retryAbortControllerRef.current = null;
+      }
+      sessionIdRef.current =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `ai-session-unmount-${Date.now()}`;
 
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         try {
@@ -180,6 +197,9 @@ export const SpeakingAIView: React.FC = () => {
       container.speechTTSEngine.stop();
       container.speechSTTEngine.stop();
       container.speechSTTEngine.abort();
+      void container.audioRecorderEngine
+        .stop(useTamSpeakStore.getState().user?.id || 'guest-user', sessionIdRef.current)
+        .catch(() => {});
       audioAnalyzerRef.current.stopAnalyzing(0);
       setIsAutoVadEnabled(false);
 
@@ -205,11 +225,38 @@ export const SpeakingAIView: React.FC = () => {
     };
   }, []);
 
+  // Auto VAD Hands-Free Flow with Echo Lock
+  const vadSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleVadSilenceSubmit = useCallback(() => {
+    if (vadSilenceTimerRef.current) {
+      clearTimeout(vadSilenceTimerRef.current);
+      vadSilenceTimerRef.current = null;
+    }
+    if (!useTamSpeakStore.getState().isAutoVadEnabled || !isHoldingRef.current) {
+      return;
+    }
+    if (SpeechNoiseFilter.hasSubstantialSpeechForVad(transcriptBufferRef.current)) {
+      vadSilenceTimerRef.current = setTimeout(() => {
+        vadSilenceTimerRef.current = null;
+        if (isHoldingRef.current && useTamSpeakStore.getState().orbState === 'listening') {
+          void stopVoiceInputRef.current();
+        }
+      }, 2000);
+    }
+  }, []);
+
   // Start Voice Input
   const startVoiceInput = useCallback(async () => {
     if (isHoldingRef.current) return;
     isHoldingRef.current = true;
+    const startToken = ++micStartTokenRef.current;
+
     await SharedAudioContext.unlock();
+    if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+      return;
+    }
+
     setIsHolding(true);
     setOrbState('listening');
 
@@ -225,16 +272,33 @@ export const SpeakingAIView: React.FC = () => {
 
     try {
       const micStream = await audioAnalyzer.startAnalyzing();
+      if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+        micStream.getTracks().forEach((track) => {
+          try { track.stop(); } catch { /* noop */ }
+        });
+        audioAnalyzer.stopAnalyzing(0);
+        return;
+      }
+
       await container.audioRecorderEngine.start(micStream);
+      if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+        void container.audioRecorderEngine
+          .stop(user?.id || 'guest-user', sessionIdRef.current)
+          .catch(() => {});
+        audioAnalyzer.stopAnalyzing(0);
+        return;
+      }
 
       transcriptBufferRef.current = '';
       setLiveSpeechTranscript('');
 
       container.speechSTTEngine.start({
         onUpdate: (finalText, interimText) => {
+          if (!isHoldingRef.current || !isMountedRef.current) return;
           const combined = `${finalText} ${interimText}`.trim();
           transcriptBufferRef.current = combined;
           setLiveSpeechTranscript(combined);
+          scheduleVadSilenceSubmit();
         },
         onError: (err) => {
           console.warn('Speech recognition warning:', err);
@@ -242,17 +306,23 @@ export const SpeakingAIView: React.FC = () => {
       });
     } catch (err: any) {
       console.error('Failed to access microphone or start STT:', err);
+      audioAnalyzer.stopAnalyzing(0);
       setOrbState('idle');
       setIsHolding(false);
       isHoldingRef.current = false;
       setLiveSpeechTranscript('');
     }
-  }, [audioAnalyzer, setLiveSpeechTranscript, setOrbState]);
+  }, [audioAnalyzer, scheduleVadSilenceSubmit, setLiveSpeechTranscript, setOrbState, user?.id]);
 
   // Stop Voice Input & Send to AI Best Friend with Full History & Contextual Phonetic Auto-Correction
   const stopVoiceInput = useCallback(async () => {
     if (!isHoldingRef.current) return;
     isHoldingRef.current = false;
+    micStartTokenRef.current += 1;
+    if (vadSilenceTimerRef.current) {
+      clearTimeout(vadSilenceTimerRef.current);
+      vadSilenceTimerRef.current = null;
+    }
     setIsHolding(false);
     setOrbState('thinking');
 
@@ -260,9 +330,8 @@ export const SpeakingAIView: React.FC = () => {
     let spokenTranscript = container.speechSTTEngine.stop() || transcriptBufferRef.current;
     setLiveSpeechTranscript('');
 
-    // 2. Stop Audio Analyzer
+    // 2. Stop Audio Analyzer & MediaRecorder
     const wordCount = spokenTranscript.split(/\s+/).filter(Boolean).length;
-    // 3. Stop MediaRecorder
     const userId = user?.id || 'guest-user';
     const tempSessionId = `speaking-ai-${Date.now()}`;
     let recResult: { recordingId: string; blob: Blob; mimeType: string; durationSeconds: number } | null = null;
@@ -273,6 +342,7 @@ export const SpeakingAIView: React.FC = () => {
     }
 
     const analyzerStats = audioAnalyzer.stopAnalyzing(wordCount);
+    if (!isMountedRef.current) return;
 
     if (!recResult?.blob || recResult.blob.size === 0 || recResult.durationSeconds < 0.5 || analyzerStats.peakLevel < 0.02) {
       setErrorMessage('Không nghe thấy giọng nói. Hãy giữ nút và nói rõ hơn vào micro.');
@@ -280,12 +350,7 @@ export const SpeakingAIView: React.FC = () => {
       return;
     }
 
-    if (!spokenTranscript.trim() && !recResult?.blob) {
-      setOrbState('idle');
-      return;
-    }
-
-    const actualDurationSeconds = recResult?.durationSeconds || 1;
+    const actualDurationSeconds = recResult.durationSeconds || 1;
     const speechValidation = SpeechNoiseFilter.validateSpeech(spokenTranscript, actualDurationSeconds);
     if (!speechValidation.isValid) {
       console.warn('Discarded accidental voice / noise input:', speechValidation.reason, spokenTranscript);
@@ -310,7 +375,8 @@ export const SpeakingAIView: React.FC = () => {
     if (activeAbortControllerRef.current) {
       activeAbortControllerRef.current.abort();
     }
-    activeAbortControllerRef.current = new AbortController();
+    const abortController = new AbortController();
+    activeAbortControllerRef.current = abortController;
 
     // 6. Stale Closure Fix: Always read the latest full session history directly from store
     const latestMessages = useTamSpeakStore.getState().ephemeralMessages;
@@ -324,6 +390,14 @@ export const SpeakingAIView: React.FC = () => {
       text: m.text,
     }));
 
+    // One Gemini SSE request per turn; sentence chunks are displayed and spoken as they arrive.
+    const aiTurn: EphemeralTurn = {
+      id: `ephem-ai-${Date.now()}`,
+      speaker: 'ai',
+      text: '',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+
     try {
       lastApiCallTimestampRef.current = Date.now();
 
@@ -334,24 +408,23 @@ export const SpeakingAIView: React.FC = () => {
         wasSttMisrecognized: false,
       });
 
-      // One Gemini SSE request per turn; sentence chunks are displayed and spoken as they arrive.
-      const aiTurn: EphemeralTurn = {
-        id: `ephem-ai-${Date.now()}`,
-        speaker: 'ai',
-        text: '',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
       addEphemeralMessage(aiTurn);
       setOrbState('speaking');
       let streamedReply = '';
       let streamComplete = false;
       const ttsQueue = new SentenceTTSQueue((sentence, done) => {
+        if (turnSessionId !== sessionIdRef.current || !isMountedRef.current || abortController.signal.aborted) {
+          done();
+          return;
+        }
         container.speechTTSEngine.speak(sentence, {
           onEnd: done,
           onError: done,
         });
       }, () => {
-        if (streamComplete && isMountedRef.current) setOrbState('idle');
+        if (streamComplete && isMountedRef.current && turnSessionId === sessionIdRef.current) {
+          setOrbState('idle');
+        }
       });
       const reply = await geminiStreamingService.streamReply({
         apiKey: aiService.getActiveApiKey(),
@@ -360,32 +433,37 @@ export const SpeakingAIView: React.FC = () => {
           ...fullSessionHistory.slice(-6).map((turn) => ({ role: turn.speaker === 'ai' ? 'model' as const : 'user' as const, text: turn.text })),
           { role: 'user', text: spokenTranscript },
         ],
-        signal: activeAbortControllerRef.current.signal,
+        signal: abortController.signal,
         onSentence: (sentence) => {
-          if (turnSessionId !== sessionIdRef.current) return;
+          if (turnSessionId !== sessionIdRef.current || !isMountedRef.current || abortController.signal.aborted) return;
           streamedReply = `${streamedReply}${streamedReply ? ' ' : ''}${sentence}`;
           updateEphemeralMessage(aiTurn.id, { text: streamedReply });
           ttsQueue.enqueue(sentence);
         },
       });
-      if (turnSessionId !== sessionIdRef.current) return;
+      if (turnSessionId !== sessionIdRef.current || !isMountedRef.current || abortController.signal.aborted) return;
       if (!streamedReply && reply) updateEphemeralMessage(aiTurn.id, { text: reply });
       streamComplete = true;
       if (!reply) throw new Error('Gemini returned an empty reply.');
       if (!container.speechTTSEngine.isCurrentlySpeaking()) setOrbState('idle');
     } catch (err) {
+      if (turnSessionId !== sessionIdRef.current || !isMountedRef.current || abortController.signal.aborted || (err as Error)?.name === 'AbortError') {
+        removeEphemeralMessage(aiTurn.id);
+        return;
+      }
       console.error('Speaking AI conversation error:', err);
+      removeEphemeralMessage(aiTurn.id);
+      container.speechTTSEngine.stop();
       setOrbState('idle');
       const errorMsg =
         (err as Error).message ||
         'Chưa cấu hình API Key hoặc kết nối AI thất bại. Vui lòng kiểm tra API Key Google Gemini trong mục "AI & Voice Settings".';
       setErrorMessage(errorMsg);
-
     }
   }, [
     addEphemeralMessage,
     updateEphemeralMessage,
-    addPronunciationMistake,
+    removeEphemeralMessage,
     audioAnalyzer,
     setLiveSpeechTranscript,
     setOrbState,
@@ -415,6 +493,15 @@ export const SpeakingAIView: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (isTypingInInput(target)) return;
+
+      const storeState = useTamSpeakStore.getState();
+      if (
+        storeState.authModalOpen ||
+        storeState.topicChangeWarningModalOpen ||
+        storeState.revealWarningModalOpen
+      ) {
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -461,9 +548,6 @@ export const SpeakingAIView: React.FC = () => {
     };
   }, []);
 
-  // Auto VAD Hands-Free Flow with Echo Lock
-  const vadSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   useEffect(() => {
     if (!isAutoVadEnabled) {
       if (vadSilenceTimerRef.current) {
@@ -479,26 +563,6 @@ export const SpeakingAIView: React.FC = () => {
         stopVoiceInputRef.current();
       }
     }
-  }, [isAutoVadEnabled, orbState]);
-
-  // VAD Auto-Submit when silence follows substantial speech
-  useEffect(() => {
-    if (!isAutoVadEnabled || !isHoldingRef.current || orbState !== 'listening') {
-      return;
-    }
-
-    if (SpeechNoiseFilter.hasSubstantialSpeechForVad(transcriptBufferRef.current)) {
-      if (vadSilenceTimerRef.current) clearTimeout(vadSilenceTimerRef.current);
-      vadSilenceTimerRef.current = setTimeout(() => {
-        if (isHoldingRef.current && orbState === 'listening') {
-          stopVoiceInputRef.current();
-        }
-      }, 2000);
-    }
-
-    return () => {
-      if (vadSilenceTimerRef.current) clearTimeout(vadSilenceTimerRef.current);
-    };
   }, [isAutoVadEnabled, orbState]);
 
   // Replay AI Audio
@@ -521,6 +585,13 @@ export const SpeakingAIView: React.FC = () => {
     const messageIndex = currentMessages.findIndex((item) => item.id === message.id);
     if (messageIndex < 0) return;
 
+    if (retryAbortControllerRef.current) {
+      retryAbortControllerRef.current.abort();
+    }
+    const abortController = new AbortController();
+    retryAbortControllerRef.current = abortController;
+    const turnSessionId = sessionIdRef.current;
+
     setRetryingMessageId(message.id);
     setErrorMessage(null);
     setOrbState('thinking');
@@ -542,20 +613,33 @@ export const SpeakingAIView: React.FC = () => {
         apiKey: aiService.getActiveApiKey(),
         model: activeAIProvider || aiService.getCurrentModel(),
         history: [...history.slice(-6), { role: 'user', text: message.text }],
+        signal: abortController.signal,
         onSentence: (sentence) => {
+          if (turnSessionId !== sessionIdRef.current || !isMountedRef.current || abortController.signal.aborted) return;
           streamedReply = `${streamedReply}${streamedReply ? ' ' : ''}${sentence}`;
           updateEphemeralMessage(aiTurn.id, { text: streamedReply });
         },
       });
+      if (turnSessionId !== sessionIdRef.current || !isMountedRef.current || abortController.signal.aborted) {
+        removeEphemeralMessage(aiTurn.id);
+        return;
+      }
       if (!streamedReply && reply) updateEphemeralMessage(aiTurn.id, { text: reply });
       if (!reply) throw new Error('Gemini returned an empty reply.');
       handleReplayAIMessage(reply);
     } catch (err) {
       removeEphemeralMessage(aiTurn.id);
-      setErrorMessage((err as Error).message || 'Không thể tải lại phản hồi AI.');
-      setOrbState('idle');
+      if (turnSessionId === sessionIdRef.current && isMountedRef.current && !abortController.signal.aborted && (err as Error)?.name !== 'AbortError') {
+        setErrorMessage((err as Error).message || 'Không thể tải lại phản hồi AI.');
+        setOrbState('idle');
+      }
     } finally {
-      setRetryingMessageId(null);
+      if (retryAbortControllerRef.current === abortController) {
+        retryAbortControllerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setRetryingMessageId(null);
+      }
     }
   }, [activeAIProvider, addEphemeralMessage, removeEphemeralMessage, retryingMessageId, setOrbState, updateEphemeralMessage]);
 
@@ -564,6 +648,10 @@ export const SpeakingAIView: React.FC = () => {
     if (activeAbortControllerRef.current) {
       activeAbortControllerRef.current.abort();
       activeAbortControllerRef.current = null;
+    }
+    if (retryAbortControllerRef.current) {
+      retryAbortControllerRef.current.abort();
+      retryAbortControllerRef.current = null;
     }
     sessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `ai-session-${Date.now()}`;
 
@@ -848,11 +936,29 @@ export const SpeakingAIView: React.FC = () => {
               {/* Push-to-Talk (Hold [Space]) */}
               <button
                 type="button"
-                onMouseDown={startVoiceInput}
-                onMouseUp={stopVoiceInput}
-                onTouchStart={(event) => { event.preventDefault(); void startVoiceInput(); }}
-                onTouchEnd={stopVoiceInput}
-                onTouchCancel={stopVoiceInput}
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  try {
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                  void startVoiceInput();
+                }}
+                onPointerUp={(event) => {
+                  event.preventDefault();
+                  try {
+                    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                      event.currentTarget.releasePointerCapture(event.pointerId);
+                    }
+                  } catch {
+                    // ignore
+                  }
+                  void stopVoiceInput();
+                }}
+                onPointerCancel={() => {
+                  void stopVoiceInput();
+                }}
                 onContextMenu={(event) => event.preventDefault()}
                 className={`touch-none select-none [-webkit-touch-callout:none] [-webkit-user-select:none] flex-1 flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2.5 sm:py-3 rounded-2xl font-bold text-xs tracking-wide transition-all shadow-xs active-press border cursor-pointer ${
                   isHolding

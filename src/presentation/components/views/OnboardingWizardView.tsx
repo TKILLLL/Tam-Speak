@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
@@ -7,11 +7,14 @@ import {
   Volume2,
   Award,
   Target,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { useTamSpeakStore } from '../../store';
 import { aiService, PlacementTestResult } from '../../../infrastructure/ai/AIService';
 import { container } from '../../../di/DIContainer';
 import { UserStorageService } from '../../../infrastructure/security/UserStorageService';
+import { supabase, isSupabaseConfigured } from '../../../infrastructure/database/supabase/supabaseClient';
 
 export const OnboardingWizardView: React.FC = () => {
   const { user, setUser, setHasCompletedOnboarding, setCurrentView } = useTamSpeakStore();
@@ -52,32 +55,84 @@ export const OnboardingWizardView: React.FC = () => {
   // Step 2: Placement Test 3 Answers
   const [currentQIndex, setCurrentQIndex] = useState(0);
   const [placementQuestions, setPlacementQuestions] = useState<Array<{ label: string; prompt: string }>>([]);
+  const [isLoadingQuestions, setIsLoadingQuestions] = useState(true);
+  const [questionsError, setQuestionsError] = useState<string | null>(null);
   const [answers, setAnswers] = useState<string[]>([]);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingText, setRecordingText] = useState('');
   const transcriptBufferRef = useRef('');
+  const isRecordingRef = useRef(false);
+  isRecordingRef.current = isRecording;
 
   // Step 3: Evaluation Result
   const [evaluating, setEvaluating] = useState(false);
   const [evaluationResult, setEvaluationResult] = useState<PlacementTestResult | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    aiService.generatePlacementQuestions().then((questions) => {
-      if (!active) return;
-      setPlacementQuestions(questions);
-      setAnswers(Array.from({ length: questions.length }, () => ''));
-    }).catch(() => {
-      if (active) setPlacementQuestions([]);
-    });
-    return () => { active = false; };
+  const loadQuestions = useCallback(async (isActive?: () => boolean) => {
+    setIsLoadingQuestions(true);
+    setQuestionsError(null);
+    try {
+      const questions = await aiService.generatePlacementQuestions();
+      if (isActive && !isActive()) return;
+      if (questions.length === 0) {
+        setPlacementQuestions([]);
+        setQuestionsError('Chưa có câu hỏi kiểm tra (có thể bạn chưa cấu hình Gemini API Key).');
+      } else {
+        setPlacementQuestions(questions);
+        setAnswers(Array.from({ length: questions.length }, () => ''));
+        setCurrentQIndex(0);
+      }
+    } catch (err) {
+      if (isActive && !isActive()) return;
+      setPlacementQuestions([]);
+      setQuestionsError((err as Error).message || 'Không thể tải câu hỏi xếp lớp từ AI.');
+    } finally {
+      if (!isActive || isActive()) {
+        setIsLoadingQuestions(false);
+      }
+    }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void loadQuestions(() => active);
+    return () => {
+      active = false;
+      container.speechTTSEngine.stop();
+      if (isRecordingRef.current) {
+        container.speechSTTEngine.stop();
+        container.speechSTTEngine.abort();
+        isRecordingRef.current = false;
+      }
+    };
+  }, [loadQuestions]);
+
+  const stopRecordingIfActive = useCallback((saveToCurrentQuestion = true) => {
+    container.speechTTSEngine.stop();
+    if (!isRecordingRef.current) return;
+    isRecordingRef.current = false;
+    setIsRecording(false);
+    const stopped = container.speechSTTEngine.stop() || transcriptBufferRef.current;
+    container.speechSTTEngine.abort();
+    if (saveToCurrentQuestion && stopped.trim()) {
+      setAnswers((prev) => {
+        const updated = [...prev];
+        updated[currentQIndex] = stopped.trim();
+        return updated;
+      });
+    }
+    transcriptBufferRef.current = '';
+    setRecordingText('');
+  }, [currentQIndex]);
+
   const startRecording = async () => {
+    if (isRecordingRef.current || placementQuestions.length === 0) return;
     try {
+      container.speechTTSEngine.stop();
       transcriptBufferRef.current = '';
       setRecordingText('');
       setIsRecording(true);
+      isRecordingRef.current = true;
 
       container.speechSTTEngine.start({
         onUpdate: (finalText, interimText) => {
@@ -87,15 +142,20 @@ export const OnboardingWizardView: React.FC = () => {
         },
         onError: (err) => {
           console.warn('STT warning:', err);
+          setIsRecording(false);
+          isRecordingRef.current = false;
         },
       });
     } catch (err) {
       console.warn('Cannot start mic:', err);
       setIsRecording(false);
+      isRecordingRef.current = false;
     }
   };
 
   const stopRecording = () => {
+    if (!isRecordingRef.current) return;
+    isRecordingRef.current = false;
     setIsRecording(false);
     const stopped = container.speechSTTEngine.stop() || transcriptBufferRef.current || recordingText;
     if (stopped.trim()) {
@@ -103,22 +163,30 @@ export const OnboardingWizardView: React.FC = () => {
       updated[currentQIndex] = stopped.trim();
       setAnswers(updated);
     }
+    transcriptBufferRef.current = '';
     setRecordingText('');
   };
 
   const handleNextQuestion = () => {
+    stopRecordingIfActive(true);
     if (currentQIndex < placementQuestions.length - 1) {
       setCurrentQIndex(currentQIndex + 1);
     }
   };
 
   const handlePrevQuestion = () => {
+    stopRecordingIfActive(true);
     if (currentQIndex > 0) {
       setCurrentQIndex(currentQIndex - 1);
     }
   };
 
   const handleCompletePlacementTest = async () => {
+    stopRecordingIfActive(true);
+    if (placementQuestions.length === 0) {
+      handleSkipPlacementTest();
+      return;
+    }
     setEvaluating(true);
     setStep(3);
 
@@ -146,6 +214,7 @@ export const OnboardingWizardView: React.FC = () => {
   };
 
   const handleSkipPlacementTest = () => {
+    stopRecordingIfActive(false);
     const defaultResult: PlacementTestResult = {
       overallBand: 5.5,
       cefrLevel: 'b1',
@@ -167,9 +236,9 @@ export const OnboardingWizardView: React.FC = () => {
       avatarUrl: user?.avatarUrl || null,
       targetBand,
       currentLevel: finalCefr,
-      streakDays: 1,
+      streakDays: user?.streakDays || 1,
       lastPracticeDate: new Date().toISOString().split('T')[0] || null,
-      totalPracticeMinutes: 5,
+      totalPracticeMinutes: user?.totalPracticeMinutes ?? 5,
       role: (user?.role || 'user') as 'admin' | 'user',
       hasCompletedOnboarding: true,
     };
@@ -183,6 +252,22 @@ export const OnboardingWizardView: React.FC = () => {
       UserStorageService.clearUserOnboardingDraft(user?.id);
     } catch {
       // ignore
+    }
+
+    if (isSupabaseConfigured() && user?.id) {
+      void supabase
+        .from('profiles')
+        .update({
+          display_name: updatedProfile.displayName,
+          target_band: updatedProfile.targetBand,
+          current_level: updatedProfile.currentLevel,
+        })
+        .eq('id', user.id)
+        .then(({ error }) => {
+          if (error) {
+            console.warn('Could not sync onboarding profile to Supabase:', error.message);
+          }
+        });
     }
 
     setCurrentView('conversation');
@@ -299,109 +384,145 @@ export const OnboardingWizardView: React.FC = () => {
         {/* STEP 2: 3-Question Audio Placement Test */}
         {step === 2 && (
           <div className="space-y-6 animate-in fade-in">
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[11px] font-bold text-teal-700 uppercase tracking-wider">
-                  {placementQuestions[currentQIndex]?.label}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => speakPrompt(placementQuestions[currentQIndex]?.prompt || '')}
-                  title="Nghe câu hỏi"
-                  className="flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-teal-700"
-                >
-                  <Volume2 className="w-3.5 h-3.5 text-teal-600" />
-                  <span>Nghe câu hỏi</span>
-                </button>
+            {isLoadingQuestions ? (
+              <div className="py-10 flex flex-col items-center justify-center text-center space-y-3">
+                <Loader2 className="w-8 h-8 text-teal-600 animate-spin" />
+                <p className="text-xs font-semibold text-slate-700">
+                  Đang tạo 3 câu hỏi kiểm tra xếp lớp bằng AI...
+                </p>
               </div>
-              <p className="text-sm font-semibold text-slate-900 leading-relaxed">
-                "{placementQuestions[currentQIndex]?.prompt}"
-              </p>
-            </div>
-
-            {/* Answer Box */}
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
-                Câu trả lời của bạn
-              </label>
-              <textarea
-                rows={3}
-                value={isRecording ? recordingText : answers[currentQIndex] || ''}
-                onChange={(e) => {
-                  const updated = [...answers];
-                  updated[currentQIndex] = e.target.value;
-                  setAnswers(updated);
-                }}
-                placeholder="Nói bằng micro hoặc nhập câu trả lời của bạn tại đây..."
-                className="w-full p-4 rounded-2xl border border-slate-200 focus:outline-hidden focus:border-teal-500 text-sm font-normal leading-relaxed"
-              />
-            </div>
-
-            {/* Mic Controls & Actions */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-              <div className="flex items-center gap-2 w-full sm:w-auto">
-                {isRecording ? (
+            ) : placementQuestions.length === 0 || questionsError ? (
+              <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 space-y-3 text-xs">
+                <p className="font-bold text-amber-900">Không thể tải câu hỏi xếp lớp từ AI</p>
+                <p className="text-amber-800 leading-relaxed">
+                  {questionsError || 'Chưa cấu hình Gemini API Key hoặc kết nối tạm gián đoạn. Bạn có thể bỏ qua bài test để bắt đầu ngay ở trình độ trung cấp B1 và thêm API Key sau trong Settings.'}
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={stopRecording}
-                    className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm transition-all animate-pulse"
+                    onClick={() => void loadQuestions()}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-300 bg-white hover:bg-amber-100/60 text-amber-900 font-semibold transition-colors"
                   >
-                    <Square className="w-3.5 h-3.5 fill-white" />
-                    <span>Dừng ghi âm</span>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Thử tải lại câu hỏi</span>
                   </button>
-                ) : (
                   <button
                     type="button"
-                    onClick={startRecording}
-                    className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm transition-all"
+                    onClick={handleSkipPlacementTest}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold shadow-xs transition-colors"
                   >
-                    <Mic className="w-3.5 h-3.5" />
-                    <span>Bấm để nói bằng Microphone</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={handleSkipPlacementTest}
-                  title="Bỏ qua bài test và bắt đầu với trình độ trung cấp B1"
-                  className="px-3.5 py-2.5 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-semibold transition-colors"
-                >
-                  Bỏ qua bài test (Sử dụng trình độ B1)
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                {currentQIndex > 0 && (
-                  <button
-                    type="button"
-                    onClick={handlePrevQuestion}
-                    className="px-4 py-2.5 rounded-2xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-colors"
-                  >
-                    Câu trước
-                  </button>
-                )}
-
-                {currentQIndex < placementQuestions.length - 1 ? (
-                  <button
-                    type="button"
-                    onClick={handleNextQuestion}
-                    className="flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors"
-                  >
-                    <span>Câu tiếp theo</span>
+                    <span>Bỏ qua bài test (Sử dụng trình độ B1)</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleCompletePlacementTest}
-                    className="flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md transition-colors"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Hoàn thành & Chấm điểm</span>
-                  </button>
-                )}
+                </div>
               </div>
-            </div>
+            ) : (
+              <>
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[11px] font-bold text-teal-700 uppercase tracking-wider">
+                      {placementQuestions[currentQIndex]?.label}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => speakPrompt(placementQuestions[currentQIndex]?.prompt || '')}
+                      title="Nghe câu hỏi"
+                      className="flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-teal-700"
+                    >
+                      <Volume2 className="w-3.5 h-3.5 text-teal-600" />
+                      <span>Nghe câu hỏi</span>
+                    </button>
+                  </div>
+                  <p className="text-sm font-semibold text-slate-900 leading-relaxed">
+                    "{placementQuestions[currentQIndex]?.prompt}"
+                  </p>
+                </div>
+
+                {/* Answer Box */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
+                    Câu trả lời của bạn
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={isRecording ? recordingText : answers[currentQIndex] || ''}
+                    onChange={(e) => {
+                      const updated = [...answers];
+                      updated[currentQIndex] = e.target.value;
+                      setAnswers(updated);
+                    }}
+                    placeholder="Nói bằng micro hoặc nhập câu trả lời của bạn tại đây..."
+                    className="w-full p-4 rounded-2xl border border-slate-200 focus:outline-hidden focus:border-teal-500 text-sm font-normal leading-relaxed"
+                  />
+                </div>
+
+                {/* Mic Controls & Actions */}
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
+                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                    {isRecording ? (
+                      <button
+                        type="button"
+                        onClick={stopRecording}
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm transition-all animate-pulse"
+                      >
+                        <Square className="w-3.5 h-3.5 fill-white" />
+                        <span>Dừng ghi âm</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={startRecording}
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm transition-all"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        <span>Bấm để nói bằng Microphone</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleSkipPlacementTest}
+                      title="Bỏ qua bài test và bắt đầu với trình độ trung cấp B1"
+                      className="px-3.5 py-2.5 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-semibold transition-colors"
+                    >
+                      Bỏ qua bài test (Sử dụng trình độ B1)
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                    {currentQIndex > 0 && (
+                      <button
+                        type="button"
+                        onClick={handlePrevQuestion}
+                        className="px-4 py-2.5 rounded-2xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 transition-colors"
+                      >
+                        Câu trước
+                      </button>
+                    )}
+
+                    {currentQIndex < placementQuestions.length - 1 ? (
+                      <button
+                        type="button"
+                        onClick={handleNextQuestion}
+                        className="flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors"
+                      >
+                        <span>Câu tiếp theo</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCompletePlacementTest}
+                        className="flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md transition-colors"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Hoàn thành & Chấm điểm</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
 

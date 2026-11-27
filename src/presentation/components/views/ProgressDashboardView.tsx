@@ -23,6 +23,54 @@ import { container } from '../../../di/DIContainer';
 import { PracticeSession } from '../../../domain/entities/PracticeSession';
 import { AggregatedUserStats } from '../../../domain/interfaces/ISessionRepository';
 
+export interface WeeklyMinuteBucket {
+  day: string;
+  dateKey: string;
+  minutes: number;
+}
+
+function toLocalDateKey(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function computeWeeklyPracticeMinutes(
+  sessions: ReadonlyArray<{ createdAt: Date | string; durationSeconds: number }>,
+  now: Date = new Date()
+): WeeklyMinuteBucket[] {
+  const dayLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const buckets: WeeklyMinuteBucket[] = [];
+  const bucketByDateKey = new Map<string, WeeklyMinuteBucket>();
+
+  for (let offset = 6; offset >= 0; offset--) {
+    const d = new Date(startOfToday);
+    d.setDate(startOfToday.getDate() - offset);
+    const dateKey = toLocalDateKey(d);
+    const bucket: WeeklyMinuteBucket = {
+      day: dayLabels[d.getDay()]!,
+      dateKey,
+      minutes: 0,
+    };
+    buckets.push(bucket);
+    bucketByDateKey.set(dateKey, bucket);
+  }
+
+  for (const s of sessions) {
+    const sessionDate = s.createdAt instanceof Date ? s.createdAt : new Date(s.createdAt);
+    if (Number.isNaN(sessionDate.getTime())) continue;
+    const key = toLocalDateKey(sessionDate);
+    const targetBucket = bucketByDateKey.get(key);
+    if (targetBucket && s.durationSeconds > 0) {
+      targetBucket.minutes += Math.max(1, Math.round(s.durationSeconds / 60));
+    }
+  }
+
+  return buckets;
+}
+
 export const ProgressDashboardView: React.FC = () => {
   const { user, activeSession, setCurrentView } = useTamSpeakStore();
   const userId = user?.id || 'guest-user';
@@ -53,22 +101,8 @@ export const ProgressDashboardView: React.FC = () => {
     };
   }, [userId, activeSession]);
 
-  // Compute 100% Real Weekly Data (Mon - Sun)
-  const daysOfWeek = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const weeklyData = daysOfWeek.map((day) => ({ day, minutes: 0 }));
-
-  const now = new Date();
-  const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-
-  sessions.forEach((s) => {
-    const sessionDate = new Date(s.createdAt);
-    if (sessionDate >= oneWeekAgo) {
-      const jsDay = sessionDate.getDay();
-      const dayIndex = jsDay === 0 ? 6 : jsDay - 1;
-      const mins = Math.max(1, Math.round(s.durationSeconds / 60));
-      weeklyData[dayIndex]!.minutes += mins;
-    }
-  });
+  // Compute real rolling 7-calendar-day data without overlapping weekday double-counts
+  const weeklyData = computeWeeklyPracticeMinutes(sessions);
 
   // Compute 100% Real Band Progression
   const scoredSessions = sessions
@@ -82,10 +116,15 @@ export const ProgressDashboardView: React.FC = () => {
     fluency: s.fluencyScore ? Number(s.fluencyScore.getValue().toFixed(1)) : 0,
   }));
 
-  const totalMinutes =
-    user?.totalPracticeMinutes ??
-    stats?.totalDurationMinutes ??
-    sessions.reduce((acc, s) => acc + Math.max(1, Math.round(s.durationSeconds / 60)), 0);
+  const computedSessionMinutes = sessions.reduce(
+    (acc, s) => acc + (s.durationSeconds > 0 ? Math.max(1, Math.round(s.durationSeconds / 60)) : 0),
+    0
+  );
+  const totalMinutes = Math.max(
+    user?.totalPracticeMinutes ?? 0,
+    stats?.totalDurationMinutes ?? 0,
+    computedSessionMinutes
+  );
 
   const averageBandDisplay = stats?.averageOverallBand
     ? stats.averageOverallBand.getValue().toFixed(1)

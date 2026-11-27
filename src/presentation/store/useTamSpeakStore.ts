@@ -3,6 +3,24 @@ import { DialogueTurn } from '../../domain/entities/PracticeSession';
 import { PracticeSessionDTO, CustomTopicDTO, UserProfileDTO } from '../../application/dtos';
 import { GeneratedVocabHints } from '../../infrastructure/ai/AIService';
 import { UserStorageService } from '../../infrastructure/security/UserStorageService';
+import { isSupabaseConfigured } from '../../infrastructure/database/supabase/supabaseClient';
+
+let penaltyToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function revokeTurnAudioUrls(turns: DialogueTurn[]): void {
+  if (typeof window === 'undefined' || typeof window.URL?.revokeObjectURL !== 'function') {
+    return;
+  }
+  for (const turn of turns) {
+    if (turn.audioUrl) {
+      try {
+        window.URL.revokeObjectURL(turn.audioUrl);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 
 export interface MockTestProgress {
   topicTitle: string;
@@ -251,23 +269,41 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
   },
   setUser: (user) => set({ user }),
 
-  resetAll: () =>
+  resetAll: () => {
+    revokeTurnAudioUrls(get().dialogueTurns);
+    if (penaltyToastTimer) {
+      clearTimeout(penaltyToastTimer);
+      penaltyToastTimer = null;
+    }
+    const requireAuth = isSupabaseConfigured();
     set({
       user: null,
       authReady: true,
-      authRequired: true,
-      authModalOpen: true,
+      authRequired: requireAuth,
+      authModalOpen: requireAuth,
       authModalIsSignUp: false,
+      activePart: 'part1',
+      activeTopicTitle: 'Part 1: Introduction & Interview',
       activeSession: null,
       activeTopic: null,
       dialogueTurns: [],
       messages: [],
       ephemeralMessages: [],
       aiVocabHints: null,
+      isLoadingVocabHints: false,
       mockTestProgress: null,
       pronunciationMistakes: [],
       customRoleplayTopics: [],
       hasCompletedOnboarding: false,
+      hasShownRevealWarningInSession: false,
+      revealWarningModalOpen: false,
+      pendingRevealTurnId: null,
+      topicChangeWarningModalOpen: false,
+      pendingTargetConfig: null,
+      pendingTopicSwitch: null,
+      isLastMessageHidden: false,
+      isAutoVadEnabled: false,
+      isFallbackActive: false,
       orbState: 'idle',
       audioLevel: 0,
       liveSpeechTranscript: '',
@@ -280,22 +316,29 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
       feedbackLanguage: 'en_vn',
       practiceMode: 'mock_test',
       targetLevel: 'b2',
-    }),
+    });
+  },
 
   loadUserDataForUser: (userId: string) => {
     const topics = UserStorageService.getUserCustomTopics(userId);
     const completed = UserStorageService.getUserOnboardingCompleted(userId);
     const settings = UserStorageService.getUserSettings(userId);
-    const savedTrialCount = Number(window.localStorage.getItem('tamspeak_guest_trial_turns') || 0);
+    let savedTrialCount = 0;
+    try {
+      const parsed = Number(window.localStorage.getItem('tamspeak_guest_trial_turns') || 0);
+      savedTrialCount = Number.isFinite(parsed) ? parsed : 0;
+    } catch {
+      savedTrialCount = 0;
+    }
     set({
-      guestTrialTurns: Number.isFinite(savedTrialCount) ? savedTrialCount : 0,
+      guestTrialTurns: savedTrialCount,
       customRoleplayTopics: topics,
       hasCompletedOnboarding: completed,
-      ...(settings?.activeVoice ? { activeAIVoice: settings.activeVoice } : {}),
-      ...(settings?.activeAIProvider ? { activeAIProvider: settings.activeAIProvider } : {}),
-      ...(settings?.feedbackLanguage ? { feedbackLanguage: settings.feedbackLanguage } : {}),
-      ...(settings?.practiceMode ? { practiceMode: settings.practiceMode as any } : {}),
-      ...(settings?.targetLevel ? { targetLevel: settings.targetLevel as any } : {}),
+      activeAIVoice: settings?.activeVoice || 'Aoede (US)',
+      activeAIProvider: settings?.activeAIProvider || 'gemini-3.8-flash',
+      feedbackLanguage: settings?.feedbackLanguage || 'en_vn',
+      practiceMode: (settings?.practiceMode as TamSpeakState['practiceMode']) || 'mock_test',
+      targetLevel: (settings?.targetLevel as TamSpeakState['targetLevel']) || 'b2',
     });
   },
 
@@ -369,15 +412,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
     })),
   clearDialogueTurns: () => {
     // Revoke old audio URLs to prevent memory leak
-    get().dialogueTurns.forEach((turn) => {
-      if (turn.audioUrl && typeof window !== 'undefined') {
-        try {
-          window.URL.revokeObjectURL(turn.audioUrl);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    revokeTurnAudioUrls(get().dialogueTurns);
     set({ dialogueTurns: [], messages: [] });
   },
 
@@ -386,9 +421,9 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
   setPendingTargetConfig: (pendingTargetConfig) => set({ pendingTargetConfig }),
   requestTopicSwitch: (config: PendingTargetConfig) => {
     if (get().dialogueTurns.length > 0) {
-      set({ pendingTargetConfig: config, topicChangeWarningModalOpen: true });
+      set({ pendingTargetConfig: config, pendingTopicSwitch: null, topicChangeWarningModalOpen: true });
     } else {
-      set({ pendingTargetConfig: config });
+      set({ pendingTargetConfig: config, pendingTopicSwitch: null });
       get().confirmTopicSwitch();
     }
   },
@@ -403,23 +438,18 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
 
     const config = get().pendingTargetConfig;
     if (!config) {
-      set({ topicChangeWarningModalOpen: false });
+      set({ topicChangeWarningModalOpen: false, pendingTopicSwitch: null });
       return;
     }
 
+    const previousTopicTitle = get().activeTopicTitle || 'IELTS Speaking';
+    const existingTurns = get().dialogueTurns;
+
     // Revoke old audio URLs to prevent memory leak
-    get().dialogueTurns.forEach((turn) => {
-      if (turn.audioUrl && typeof window !== 'undefined') {
-        try {
-          window.URL.revokeObjectURL(turn.audioUrl);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    revokeTurnAudioUrls(existingTurns);
 
     // Preserve errors into Pronunciation Lab
-    get().dialogueTurns.forEach((turn) => {
+    existingTurns.forEach((turn) => {
       turn.mistakes?.forEach((m) => {
         get().addPronunciationMistake({
           word: m.word,
@@ -427,7 +457,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
           contextSentence: turn.text,
           errorReason: m.reason || 'Phonetic friction',
           suggestedAlternative: m.suggestedAlternative || '',
-          topicTitle: get().activeTopicTitle || 'IELTS Speaking',
+          topicTitle: previousTopicTitle,
         });
       });
     });
@@ -440,7 +470,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
     set({
       activePart: config.part,
       activeTopicTitle: config.topicTitle,
-      practiceMode: (config.mode as any) || get().practiceMode,
+      practiceMode: (config.mode as TamSpeakState['practiceMode']) || get().practiceMode,
       currentExaminerPrompt: initialGreeting,
       lastAIMessage: initialGreeting,
       dialogueTurns: initialTurns,
@@ -449,10 +479,10 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
       topicChangeWarningModalOpen: false,
       pendingTargetConfig: null,
       pendingTopicSwitch: null,
-      orbState: 'speaking',
+      orbState: initialGreeting ? 'speaking' : 'idle',
     });
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (initialGreeting && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         const utterance = new SpeechSynthesisUtterance(initialGreeting);
         utterance.lang = 'en-US';
@@ -469,7 +499,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
       } catch {
         set({ orbState: 'idle' });
       }
-    } else {
+    } else if (initialGreeting) {
       set({ orbState: 'idle' });
     }
   },
@@ -479,18 +509,25 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
   setHasShownRevealWarningInSession: (shown) => set({ hasShownRevealWarningInSession: shown }),
   revealedTurnIds: [],
   revealTurn: (turnId: string) =>
-    set((state) => ({
-      revealedTurnIds: state.revealedTurnIds.includes(turnId)
-        ? state.revealedTurnIds
-        : [...state.revealedTurnIds, turnId],
-      activeSession: state.activeSession
-        ? {
-            ...state.activeSession,
-            overallScore: Math.max(1.0, (state.activeSession.overallScore ?? 7.0) - 0.5),
-            fluencyScore: Math.max(1.0, (state.activeSession.fluencyScore ?? 7.0) - 0.5),
-          }
-        : null,
-    })),
+    set((state) => {
+      if (state.revealedTurnIds.includes(turnId)) {
+        return state;
+      }
+      return {
+        revealedTurnIds: [...state.revealedTurnIds, turnId],
+        activeSession:
+          state.activeSession && state.activeSession.overallScore !== null
+            ? {
+                ...state.activeSession,
+                overallScore: Math.max(1.0, state.activeSession.overallScore - 0.5),
+                fluencyScore:
+                  state.activeSession.fluencyScore !== null
+                    ? Math.max(1.0, state.activeSession.fluencyScore - 0.5)
+                    : null,
+              }
+            : state.activeSession,
+      };
+    }),
   revealWarningModalOpen: false,
   pendingRevealTurnId: null,
   openRevealWarningModal: (turnId: string) =>
@@ -499,8 +536,13 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
     set({ revealWarningModalOpen: false, pendingRevealTurnId: null }),
   penaltyToastMessage: null,
   showPenaltyToast: (message: string) => {
+    if (penaltyToastTimer) {
+      clearTimeout(penaltyToastTimer);
+      penaltyToastTimer = null;
+    }
     set({ penaltyToastMessage: message });
-    setTimeout(() => {
+    penaltyToastTimer = setTimeout(() => {
+      penaltyToastTimer = null;
       if (get().penaltyToastMessage === message) {
         set({ penaltyToastMessage: null });
       }

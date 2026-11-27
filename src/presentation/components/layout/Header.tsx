@@ -9,7 +9,7 @@ import {
   Menu,
 } from 'lucide-react';
 import { useTamSpeakStore } from '../../store';
-import { supabase } from '../../../infrastructure/database/supabase/supabaseClient';
+import { supabase, isSupabaseConfigured } from '../../../infrastructure/database/supabase/supabaseClient';
 import { AuthBoundaryGuard } from '../../../infrastructure/security/AuthBoundaryGuard';
 
 export const Header: React.FC = () => {
@@ -42,13 +42,18 @@ export const Header: React.FC = () => {
 
   const handleSignOut = async () => {
     const previousUserId = user?.id;
-    try {
-      await supabase.auth.signOut();
-    } catch (err) {
-      console.error('Sign out error:', err);
-    }
-    AuthBoundaryGuard.resetAllStoresOnAuthChange(previousUserId);
     setDropdownOpen(false);
+    if (isSupabaseConfigured()) {
+      try {
+        await supabase.auth.signOut();
+      } catch (err) {
+        console.error('Sign out error:', err);
+      }
+    }
+    // Only run manual reset if onAuthStateChange('SIGNED_OUT') has not already cleared user
+    if (useTamSpeakStore.getState().user !== null) {
+      AuthBoundaryGuard.resetAllStoresOnAuthChange(previousUserId);
+    }
   };
 
   return (

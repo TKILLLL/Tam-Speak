@@ -60,12 +60,19 @@ export const MainLayout: React.FC = () => {
   };
 
   const handleConfirmTopicChange = () => {
-    confirmTopicSwitch();
     if (pendingTopicSwitch) {
       pendingTopicSwitch();
+    } else {
+      confirmTopicSwitch();
     }
     closeTopicChangeWarningModal();
   };
+
+  const isConversationView =
+    currentView === 'conversation' ||
+    currentView === 'ielts' ||
+    currentView === 'scratchpad' ||
+    currentView === 'vocab_bank';
 
   const renderCurrentView = () => {
     if (!authReady) return <ViewLoadingFallback />;
@@ -166,7 +173,7 @@ export const MainLayout: React.FC = () => {
             {renderCurrentView()}
 
             {/* Floating Mobile Panel Toggle Button (Only in conversation practice) */}
-            {currentView === 'conversation' && (
+            {isConversationView && (
               <button
                 type="button"
                 onClick={() => setRightPanelOpenMobile(true)}
@@ -184,18 +191,15 @@ export const MainLayout: React.FC = () => {
             )}
           </main>
 
-          {/* Right Column: Contextual Floating Panel (4 Tabs) - Desktop */}
-          {(hasCompletedOnboarding || !user) && currentView === 'conversation' && !rightPanelCollapsed && (
-            <div className="p-4 pl-0 hidden lg:block h-full overflow-hidden">
-              <ErrorBoundary fallbackTitle="Lỗi kết xuất Bảng điều khiển">
-                <RightControlPanel />
-              </ErrorBoundary>
-            </div>
-          )}
-
-          {/* Right Column: Mobile Drawer/Sheet for RightControlPanel */}
-          {(hasCompletedOnboarding || !user) && currentView === 'conversation' && (
-            <div className="lg:hidden">
+          {/* Right Column: Contextual Floating Panel (Single Responsive Instance) */}
+          {(hasCompletedOnboarding || !user) && isConversationView && (
+            <div
+              className={
+                rightPanelCollapsed
+                  ? 'lg:hidden'
+                  : 'lg:p-4 lg:pl-0 lg:block lg:h-full lg:overflow-hidden'
+              }
+            >
               <ErrorBoundary fallbackTitle="Lỗi kết xuất Bảng điều khiển">
                 <RightControlPanel />
               </ErrorBoundary>
@@ -203,7 +207,7 @@ export const MainLayout: React.FC = () => {
           )}
 
           {/* Floating Expand Button for Right Panel when Collapsed (Desktop) */}
-          {currentView === 'conversation' && rightPanelCollapsed && (
+          {isConversationView && rightPanelCollapsed && (
             <button
               onClick={() => setRightPanelCollapsed(false)}
               title="Mở bảng điều khiển"
@@ -237,7 +241,11 @@ export const MainLayout: React.FC = () => {
 
       {/* 1-Time Session Reveal Warning Modal */}
       {revealWarningModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
           <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95">
             <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto border border-amber-200">
               <AlertTriangle className="w-6 h-6" />
@@ -273,7 +281,11 @@ export const MainLayout: React.FC = () => {
 
       {/* Topic Switch Confirmation Modal */}
       {topicChangeWarningModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
           <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95">
             <div className="w-12 h-12 rounded-2xl bg-teal-50 text-teal-600 flex items-center justify-center mx-auto border border-teal-200">
               <RefreshCw className="w-6 h-6" />

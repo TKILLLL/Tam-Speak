@@ -91,10 +91,18 @@ export const AuthModal: React.FC = () => {
         if (error) throw error;
         if (data.user) {
           const userEmail = data.user.email || email;
+          const storedCompleted = UserStorageService.getUserOnboardingCompleted(data.user.id);
           try {
             const dbUser = await container.userRepository.findById(data.user.id);
             if (dbUser) {
-              const isCompleted = UserStorageService.getUserOnboardingCompleted(dbUser.id);
+              const isCompleted =
+                storedCompleted ||
+                dbUser.currentLevel !== 'unrated' ||
+                dbUser.totalPracticeMinutes > 0;
+              if (isCompleted && !storedCompleted) {
+                UserStorageService.setUserOnboardingCompleted(true, dbUser.id);
+              }
+              useTamSpeakStore.getState().setHasCompletedOnboarding(isCompleted);
               setUser({
                 id: dbUser.id,
                 email: dbUser.email.getValue(),
@@ -116,21 +124,31 @@ export const AuthModal: React.FC = () => {
             console.warn('Could not load profile from DB:', profileErr);
           }
 
+          const cachedProfile = UserStorageService.getUserProfile(data.user.id);
+          const fallbackCompleted =
+            storedCompleted || Boolean(cachedProfile?.hasCompletedOnboarding);
           const fallbackDisplayName =
-            data.user.user_metadata?.display_name || userEmail.split('@')[0] || 'Learner';
+            cachedProfile?.displayName ||
+            data.user.user_metadata?.display_name ||
+            userEmail.split('@')[0] ||
+            'Learner';
 
+          useTamSpeakStore.getState().setHasCompletedOnboarding(fallbackCompleted);
           setUser({
             id: data.user.id,
             email: userEmail,
             displayName: fallbackDisplayName,
-            avatarUrl: data.user.user_metadata?.avatar_url || null,
-            targetBand: 7.5,
-            currentLevel: 'unrated',
-            streakDays: 0,
-            lastPracticeDate: null,
-            totalPracticeMinutes: 0,
-            role: 'user',
-            hasCompletedOnboarding: false,
+            avatarUrl: cachedProfile?.avatarUrl ?? data.user.user_metadata?.avatar_url ?? null,
+            targetBand: typeof cachedProfile?.targetBand === 'number' ? cachedProfile.targetBand : 7.5,
+            currentLevel: cachedProfile?.currentLevel || 'unrated',
+            streakDays: typeof cachedProfile?.streakDays === 'number' ? cachedProfile.streakDays : 0,
+            lastPracticeDate: cachedProfile?.lastPracticeDate ?? null,
+            totalPracticeMinutes:
+              typeof cachedProfile?.totalPracticeMinutes === 'number'
+                ? cachedProfile.totalPracticeMinutes
+                : 0,
+            role: cachedProfile?.role === 'admin' ? 'admin' : 'user',
+            hasCompletedOnboarding: fallbackCompleted,
           });
           setAuthRequired(false);
           closeAuthModal();
@@ -153,20 +171,28 @@ export const AuthModal: React.FC = () => {
       setErrorMsg('Supabase chưa được cấu hình. Vui lòng thiết lập VITE_SUPABASE_URL và VITE_SUPABASE_ANON_KEY trong file .env (local) hoặc Environment Variables (Vercel).');
       return;
     }
+    setErrorMsg(null);
     try {
-      await supabase.auth.signInWithOAuth({
+      const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
           redirectTo: window.location.origin,
         },
       });
+      if (error) {
+        setErrorMsg(error.message);
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-3.5 sm:p-4 animate-in fade-in overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-3.5 sm:p-4 animate-in fade-in overflow-y-auto"
+    >
       <div className="relative w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-2xl max-h-[92vh] overflow-y-auto my-auto">
         {!authRequired && (
           <button

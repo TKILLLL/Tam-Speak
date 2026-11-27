@@ -25,6 +25,9 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    let authEpoch = 0;
+
     const registerVisit = () => {
       try {
         const returning = window.localStorage.getItem('tamspeak_visited_before') === 'true';
@@ -35,11 +38,16 @@ export const App: React.FC = () => {
       }
     };
 
-    const loadUserProfile = async (userId: string, email: string, metadata: Record<string, any>) => {
+    const loadUserProfile = async (
+      userId: string,
+      email: string,
+      metadata: Record<string, any>,
+      epoch: number
+    ) => {
+      if (cancelled || epoch !== authEpoch) return;
+
       // 1. Hydrate user-scoped preferences and custom topics
       loadUserDataForUser(userId);
-      setAuthRequired(false);
-      closeAuthModal();
 
       // 2. Hydrate user-scoped personal Gemini API key if present in user vault
       const userPersonalKey = UserStorageService.getUserPersonalApiKey(userId);
@@ -57,10 +65,23 @@ export const App: React.FC = () => {
       // 4. Hydrate user-scoped practice sessions
       container.sessionRepository.loadFromLocalStorage?.(userId);
 
+      const storedOnboardingCompleted = UserStorageService.getUserOnboardingCompleted(userId);
+
       try {
         const dbUser = await container.userRepository.findById(userId);
+        if (cancelled || epoch !== authEpoch) return;
+
         if (dbUser) {
-          const isCompleted = UserStorageService.getUserOnboardingCompleted(userId);
+          const isCompleted =
+            storedOnboardingCompleted ||
+            dbUser.currentLevel !== 'unrated' ||
+            dbUser.totalPracticeMinutes > 0;
+
+          if (isCompleted && !storedOnboardingCompleted) {
+            UserStorageService.setUserOnboardingCompleted(true, userId);
+          }
+
+          useTamSpeakStore.getState().setHasCompletedOnboarding(isCompleted);
           setUser({
             id: dbUser.id,
             email: dbUser.email.getValue(),
@@ -74,99 +95,139 @@ export const App: React.FC = () => {
             role: dbUser.role === 'admin' ? 'admin' : 'user',
             hasCompletedOnboarding: isCompleted,
           });
+          setAuthRequired(false);
+          closeAuthModal();
           return;
         }
       } catch (err) {
-        console.warn('Could not fetch user profile from Supabase DB, falling back to clean initialization:', err);
+        console.warn('Could not fetch user profile from Supabase DB, falling back to local cache:', err);
       }
 
-      // Clean New User Initialization (Zero-Trust Clean Slate)
-      const cleanDisplayName =
-        metadata?.display_name || metadata?.full_name || email.split('@')[0] || 'Learner';
+      if (cancelled || epoch !== authEpoch) return;
 
+      // Fallback when DB profile row is unavailable: preserve local onboarding & profile cache
+      const cachedProfile = UserStorageService.getUserProfile(userId);
+      const fallbackCompleted =
+        storedOnboardingCompleted || Boolean(cachedProfile?.hasCompletedOnboarding);
+      const cleanDisplayName =
+        cachedProfile?.displayName ||
+        metadata?.display_name ||
+        metadata?.full_name ||
+        email.split('@')[0] ||
+        'Learner';
+
+      useTamSpeakStore.getState().setHasCompletedOnboarding(fallbackCompleted);
       setUser({
         id: userId,
         email,
         displayName: cleanDisplayName,
-        avatarUrl: metadata?.avatar_url || null,
-        targetBand: 7.5,
-        currentLevel: 'unrated',
-        streakDays: 0,
-        lastPracticeDate: null,
-        totalPracticeMinutes: 0,
-        role: 'user',
-        hasCompletedOnboarding: false,
+        avatarUrl: cachedProfile?.avatarUrl ?? metadata?.avatar_url ?? null,
+        targetBand: typeof cachedProfile?.targetBand === 'number' ? cachedProfile.targetBand : 7.5,
+        currentLevel: cachedProfile?.currentLevel || 'unrated',
+        streakDays: typeof cachedProfile?.streakDays === 'number' ? cachedProfile.streakDays : 0,
+        lastPracticeDate: cachedProfile?.lastPracticeDate ?? null,
+        totalPracticeMinutes:
+          typeof cachedProfile?.totalPracticeMinutes === 'number'
+            ? cachedProfile.totalPracticeMinutes
+            : 0,
+        role: cachedProfile?.role === 'admin' ? 'admin' : 'user',
+        hasCompletedOnboarding: fallbackCompleted,
       });
+      setAuthRequired(false);
+      closeAuthModal();
     };
 
-    // Initialize visitor access and resume any existing authenticated session.
-    const isReturningVisitor = registerVisit();
     try {
       const storedTrialTurns = Number(window.localStorage.getItem('tamspeak_guest_trial_turns') || 0);
       setGuestTrialTurns(Number.isFinite(storedTrialTurns) ? storedTrialTurns : 0);
     } catch {
       setGuestTrialTurns(0);
     }
+
     if (!isSupabaseConfigured()) {
-      if (isReturningVisitor) {
-        setAuthRequired(true);
-        openAuthModal('signin', true);
-      }
+      setAuthRequired(false);
       setAuthReady(true);
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
-    supabase.auth.getSession().then(async ({ data: { session } }) => {
-      if (session?.user) {
-        previousUserIdRef.current = session.user.id;
-        await loadUserProfile(
-          session.user.id,
-          session.user.email || '',
-          session.user.user_metadata || {}
-        );
-      } else if (isReturningVisitor) {
-        setAuthRequired(true);
-        openAuthModal('signin', true);
-      } else {
-        previousUserIdRef.current = null;
-      }
-      setAuthReady(true);
-    }).catch(() => {
-      if (isReturningVisitor) {
-        setAuthRequired(true);
-        openAuthModal('signin', true);
-      }
-      setAuthReady(true);
-    });
+    // Only track & gate returning visitors when Supabase authentication is configured
+    const isReturningVisitor = registerVisit();
 
-    // 2. Subscribe to auth state transitions
+    const bootstrapEpoch = ++authEpoch;
+    supabase.auth
+      .getSession()
+      .then(async ({ data: { session } }) => {
+        if (cancelled || bootstrapEpoch !== authEpoch) return;
+        if (session?.user) {
+          previousUserIdRef.current = session.user.id;
+          await loadUserProfile(
+            session.user.id,
+            session.user.email || '',
+            session.user.user_metadata || {},
+            bootstrapEpoch
+          );
+        } else if (isReturningVisitor) {
+          setAuthRequired(true);
+          openAuthModal('signin', true);
+        } else {
+          previousUserIdRef.current = null;
+        }
+        if (!cancelled && bootstrapEpoch === authEpoch) {
+          setAuthReady(true);
+        }
+      })
+      .catch(() => {
+        if (cancelled || bootstrapEpoch !== authEpoch) return;
+        if (isReturningVisitor) {
+          setAuthRequired(true);
+          openAuthModal('signin', true);
+        }
+        setAuthReady(true);
+      });
+
+    // Subscribe to subsequent auth state transitions (skip INITIAL_SESSION handled above)
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+      if (cancelled || event === 'INITIAL_SESSION') return;
+
       if (event === 'SIGNED_OUT' || !session?.user) {
         if (event === 'SIGNED_OUT') {
+          authEpoch += 1;
           AuthBoundaryGuard.resetAllStoresOnAuthChange(previousUserIdRef.current);
           setAuthRequired(true);
           openAuthModal('signin', true);
           setAuthReady(true);
           previousUserIdRef.current = null;
         }
-      } else if (session.user) {
-        if (previousUserIdRef.current && previousUserIdRef.current !== session.user.id) {
-          AuthBoundaryGuard.resetAllStoresOnAuthChange(previousUserIdRef.current);
-        }
-        previousUserIdRef.current = session.user.id;
-        void loadUserProfile(
-          session.user.id,
-          session.user.email || '',
-          session.user.user_metadata || {}
-        ).finally(() => setAuthReady(true));
-        setAuthRequired(false);
-        closeAuthModal();
+        return;
       }
+
+      if (event === 'TOKEN_REFRESHED' && previousUserIdRef.current === session.user.id) {
+        return;
+      }
+
+      const nextEpoch = ++authEpoch;
+      if (previousUserIdRef.current && previousUserIdRef.current !== session.user.id) {
+        AuthBoundaryGuard.resetAllStoresOnAuthChange(previousUserIdRef.current);
+      }
+      previousUserIdRef.current = session.user.id;
+      void loadUserProfile(
+        session.user.id,
+        session.user.email || '',
+        session.user.user_metadata || {},
+        nextEpoch
+      ).finally(() => {
+        if (!cancelled && nextEpoch === authEpoch) {
+          setAuthReady(true);
+        }
+      });
     });
 
     return () => {
+      cancelled = true;
       subscription.unsubscribe();
     };
   }, [setUser, loadUserDataForUser, setAuthReady, openAuthModal, setAuthRequired, closeAuthModal, setGuestTrialTurns]);

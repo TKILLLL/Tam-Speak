@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Mic,
   MessageSquare,
@@ -11,7 +11,7 @@ import {
 import { useTamSpeakStore, ActivePartType } from '../../store';
 import { CustomTopicBuilder } from './CustomTopicBuilder';
 import { container } from '../../../di/DIContainer';
-import { PracticeMode } from '../../../domain/entities/PracticeSession';
+import { PracticeMode, PracticeSession } from '../../../domain/entities/PracticeSession';
 import { aiService } from '../../../infrastructure/ai/AIService';
 
 const mapPresetToActivePart = (presetId: string, mode: string): ActivePartType => {
@@ -135,7 +135,6 @@ export const QuickStartTab: React.FC = () => {
     setCurrentExaminerPrompt,
     setActivePart,
     setActiveTopicTitle,
-    setPendingTargetConfig,
     setOrbState,
     user,
     dialogueTurns,
@@ -156,6 +155,17 @@ export const QuickStartTab: React.FC = () => {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(() => user ? 'p1' : 'c1');
   const [showTopicPicker, setShowTopicPicker] = useState(false);
   const [isBuildingCustomTopic, setIsBuildingCustomTopic] = useState(false);
+  const prevHasUserRef = useRef(Boolean(user));
+
+  useEffect(() => {
+    const hasUser = Boolean(user);
+    if (prevHasUserRef.current !== hasUser) {
+      prevHasUserRef.current = hasUser;
+      setActiveCategory(hasUser ? 'ielts' : 'conversation');
+      setSelectedPresetId(hasUser ? 'p1' : 'c1');
+      setShowTopicPicker(false);
+    }
+  }, [user]);
 
   // If currently in Custom Topic Builder mode, render that view
   if (isBuildingCustomTopic) {
@@ -194,10 +204,12 @@ export const QuickStartTab: React.FC = () => {
 
     const topicId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `topic-${Date.now()}`;
     const sessionId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `sess-${Date.now()}`;
-    const userId = user?.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : 'guest-user');
+    const userId = user?.id || 'guest-user';
 
     // 1. Save unmastered errors from old dialogue turns to Pronunciation Lab
-    dialogueTurns.forEach((turn) => {
+    const previousTurns = useTamSpeakStore.getState().dialogueTurns;
+    const previousTopicTitle = useTamSpeakStore.getState().activeTopicTitle || title;
+    previousTurns.forEach((turn) => {
       turn.mistakes?.forEach((m) => {
         addPronunciationMistake({
           word: m.word,
@@ -205,7 +217,7 @@ export const QuickStartTab: React.FC = () => {
           contextSentence: turn.text,
           errorReason: m.reason,
           suggestedAlternative: m.suggestedAlternative,
-          topicTitle: title,
+          topicTitle: previousTopicTitle,
         });
       });
     });
@@ -254,13 +266,13 @@ export const QuickStartTab: React.FC = () => {
       createdAt: new Date().toISOString(),
     });
 
-    void import('../../../domain/entities/PracticeSession')
-      .then(({ PracticeSession: PSClass }) => {
-        const newSession = PSClass.create({ id: sessionId, userId, mode, topicId });
-        newSession.startRecording();
-        return container.sessionRepository.save(newSession);
-      })
-      .catch((err) => console.warn('Session save notice:', err));
+    try {
+      const newSession = PracticeSession.create({ id: sessionId, userId, mode, topicId });
+      newSession.startRecording();
+      void container.sessionRepository.save(newSession).catch((err) => console.warn('Session save notice:', err));
+    } catch (err) {
+      console.warn('Session save notice:', err);
+    }
 
     const calculatedPart = mapPresetToActivePart(preset.id, mode);
     setActivePart(calculatedPart);
@@ -294,10 +306,14 @@ export const QuickStartTab: React.FC = () => {
     aiService
       .generateVocabHints(title, greeting)
       .then((hints) => {
+        const latest = useTamSpeakStore.getState();
+        if (latest.activeSession?.id !== sessionId) return;
         setAiVocabHints(hints);
         setIsLoadingVocabHints(false);
       })
       .catch(() => {
+        const latest = useTamSpeakStore.getState();
+        if (latest.activeSession?.id !== sessionId) return;
         setIsLoadingVocabHints(false);
       });
 
@@ -328,19 +344,11 @@ export const QuickStartTab: React.FC = () => {
 
   const handleStartPractice = (presetToUse?: PresetCard, topicTitle?: string) => {
     const preset = presetToUse || currentPreset;
-    const title = topicTitle || preset.title;
-    const part = mapPresetToActivePart(preset.id, preset.mode);
 
     if (dialogueTurns.length > 0) {
-      setPendingTargetConfig({
-        part,
-        topicTitle: title,
-        mode: preset.mode,
-        initialGreeting: '',
-      });
-      openTopicChangeWarningModal(() => executeStartPractice(preset, topicTitle));
+      openTopicChangeWarningModal(() => void executeStartPractice(preset, topicTitle));
     } else {
-      executeStartPractice(preset, topicTitle);
+      void executeStartPractice(preset, topicTitle);
     }
   };
 

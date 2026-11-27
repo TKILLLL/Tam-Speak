@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Volume2,
   Trash2,
@@ -54,9 +54,35 @@ export const SettingsView: React.FC = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [speechRate, setSpeechRate] = useState(1);
   const [customProperNouns, setCustomProperNouns] = useState('');
+  const isMountedRef = useRef(true);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const testAbortControllerRef = useRef<AbortController | null>(null);
 
-  // Load existing settings from user-scoped storage on mount
+  const scheduleStatusClear = (delayMs = 3500) => {
+    if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = setTimeout(() => {
+      statusTimerRef.current = null;
+      if (isMountedRef.current) setStatusMessage(null);
+    }, delayMs);
+  };
+
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+      if (savingTimerRef.current) clearTimeout(savingTimerRef.current);
+      if (testAbortControllerRef.current) {
+        testAbortControllerRef.current.abort();
+        testAbortControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Load existing settings from user-scoped storage on mount or user change
+  useEffect(() => {
+    let active = true;
     const currentUserId = user?.id || null;
 
     // Load unified settings bundle
@@ -69,6 +95,9 @@ export const SettingsView: React.FC = () => {
       if (savedBundle.targetLevel) setTargetLevel(savedBundle.targetLevel as any);
       setSpeechRate(SettingsStore.getSpeechRate(currentUserId));
       setCustomProperNouns((savedBundle.customProperNouns || []).join(', '));
+    } else {
+      setSpeechRate(SettingsStore.getSpeechRate(currentUserId));
+      setCustomProperNouns('');
     }
 
     // Load Gemini API Key strictly for current user
@@ -77,10 +106,19 @@ export const SettingsView: React.FC = () => {
       setGeminiKey(savedGemini.trim());
       container.aiGateway.setPersonalKey?.('gemini', savedGemini.trim(), currentUserId);
       setPersonalApiKey(savedGemini.trim());
-      void container.aiGateway.refreshAvailableModels(savedGemini.trim()).then(setGeminiModels);
+      void container.aiGateway.refreshAvailableModels(savedGemini.trim()).then((models) => {
+        if (active && isMountedRef.current) {
+          setGeminiModels(models);
+        }
+      });
     } else {
       setGeminiKey('');
+      setGeminiModels([...GEMINI_MODELS_FALLBACK_CHAIN]);
     }
+
+    return () => {
+      active = false;
+    };
   }, [user?.id, setActiveAIProvider, setActiveAIVoice, setFeedbackLanguage, setPracticeMode, setTargetLevel]);
 
   // Subscribe to system voices loaded event
@@ -99,22 +137,38 @@ export const SettingsView: React.FC = () => {
 
   // --- Gemini API Key Handlers ---
   const handleTestGemini = async () => {
-    if (!geminiKey.trim()) {
+    const trimmedKey = geminiKey.trim();
+    if (!trimmedKey) {
       setGeminiTestStatus({ state: 'invalid', message: 'Vui lòng nhập API Key trước khi kiểm tra.' });
       return;
     }
 
+    if (testAbortControllerRef.current) {
+      testAbortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    testAbortControllerRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+
     setGeminiTestStatus({ state: 'testing', message: 'Đang gửi ping kiểm tra đến Google Gemini API qua Header X-goog-api-key...' });
     try {
-      // Test using Google REST standard with X-goog-api-key Header
-      const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
-        headers: {
-          'X-goog-api-key': geminiKey.trim(),
-        },
-      });
+      let response: Response;
+      try {
+        response = await fetch('/api/gemini/models', {
+          headers: { 'X-goog-api-key': trimmedKey },
+          signal: controller.signal,
+        });
+      } catch (proxyErr: any) {
+        if (proxyErr?.name === 'AbortError') throw proxyErr;
+        response = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+          headers: { 'X-goog-api-key': trimmedKey },
+          signal: controller.signal,
+        });
+      }
+
+      if (!isMountedRef.current || controller.signal.aborted) return;
 
       if (response.ok) {
-        const trimmedKey = geminiKey.trim();
         const currentUserId = user?.id || null;
         UserStorageService.setUserPersonalApiKey(trimmedKey, currentUserId);
         container.aiGateway.setPersonalKey?.('gemini', trimmedKey, currentUserId);
@@ -125,9 +179,11 @@ export const SettingsView: React.FC = () => {
           message: 'Valid API Key! Đã xác thực thành công và lưu vào Local Vault của bạn.',
         });
         setStatusMessage('Đã tự động lưu Google Gemini API Key cá nhân vào Local Vault của bạn!');
-        const discovered = await container.aiGateway.refreshAvailableModels(geminiKey.trim());
-        setGeminiModels(discovered);
-        setTimeout(() => setStatusMessage(null), 3500);
+        const discovered = await container.aiGateway.refreshAvailableModels(trimmedKey);
+        if (isMountedRef.current) {
+          setGeminiModels(discovered);
+          scheduleStatusClear(3500);
+        }
       } else {
         const errorData = await response.json().catch(() => ({}));
         const rawMsg = errorData?.error?.message || 'API Key không hợp lệ hoặc chưa được kích hoạt Generative Language API.';
@@ -137,11 +193,24 @@ export const SettingsView: React.FC = () => {
         });
       }
     } catch (err: any) {
+      if (!isMountedRef.current) return;
+      if (err?.name === 'AbortError') {
+        setGeminiTestStatus({
+          state: 'invalid',
+          message: 'Hết thời gian chờ (8 giây) khi kiểm tra Gemini API. Vui lòng thử lại.',
+        });
+        return;
+      }
       const safeErrorMsg = SensitiveDataRedactor.redactString(err?.message || 'Không thể ping đến Gemini API.');
       setGeminiTestStatus({
         state: 'invalid',
         message: `Lỗi kết nối mạng: ${safeErrorMsg}`,
       });
+    } finally {
+      clearTimeout(timeoutId);
+      if (testAbortControllerRef.current === controller) {
+        testAbortControllerRef.current = null;
+      }
     }
   };
 
@@ -160,22 +229,29 @@ export const SettingsView: React.FC = () => {
       const voiceOverrides = container.speechTTSEngine.getManualVoiceOverrides();
       UserStorageService.setUserVoiceOverrides(voiceOverrides, currentUserId);
 
+      const clampedRate = SettingsStore.clampSpeechRate(speechRate);
+      // Apply speech rate before saving full bundle so debounced setUserSettings is not overwritten
+      container.speechTTSEngine.setSpeechRate(clampedRate, currentUserId);
+
       const settingsBundle = {
         activeVoice: activeAIVoice,
         activeAIProvider,
         feedbackLanguage,
         practiceMode,
         targetLevel,
-        speechRate: SettingsStore.clampSpeechRate(speechRate),
+        speechRate: clampedRate,
         customProperNouns: customProperNouns.split(',').map((word) => word.trim()).filter(Boolean),
       };
 
       UserStorageService.setUserSettings(settingsBundle, currentUserId);
-      container.speechTTSEngine.setSpeechRate(speechRate, currentUserId);
       setStatusMessage('Đã lưu toàn bộ cấu hình cài đặt vào hồ sơ riêng của bạn thành công!');
-      setTimeout(() => setStatusMessage(null), 3500);
+      scheduleStatusClear(3500);
     } finally {
-      setTimeout(() => setIsSaving(false), 300);
+      if (savingTimerRef.current) clearTimeout(savingTimerRef.current);
+      savingTimerRef.current = setTimeout(() => {
+        savingTimerRef.current = null;
+        if (isMountedRef.current) setIsSaving(false);
+      }, 300);
     }
   };
 
@@ -185,9 +261,10 @@ export const SettingsView: React.FC = () => {
     container.aiGateway.setPersonalKey?.('gemini', null, currentUserId);
     clearPersonalApiKey();
     setGeminiKey('');
+    setGeminiModels([...GEMINI_MODELS_FALLBACK_CHAIN]);
     setGeminiTestStatus({ state: 'idle' });
     setStatusMessage('Đã xóa Gemini Key cá nhân. Hệ thống quay về hạn mức mặc định.');
-    setTimeout(() => setStatusMessage(null), 3500);
+    scheduleStatusClear(3500);
   };
 
   // --- Voice Handlers ---
@@ -205,7 +282,7 @@ export const SettingsView: React.FC = () => {
     const currentUserId = user?.id || null;
     container.speechTTSEngine.setManualVoiceOverride(persona, voiceName, currentUserId);
     setStatusMessage(`Đã gắn giọng "${voiceName}" cho persona ${persona}`);
-    setTimeout(() => setStatusMessage(null), 3000);
+    scheduleStatusClear(3000);
   };
 
   return (
@@ -595,6 +672,3 @@ export const SettingsView: React.FC = () => {
     </div>
   );
 };
-
-// Export alias for backwards compatibility
-export { SettingsView as VoiceSettingsView };

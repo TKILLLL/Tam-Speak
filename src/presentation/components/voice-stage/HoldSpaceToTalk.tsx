@@ -33,9 +33,6 @@ export const HoldSpaceToTalk: React.FC = () => {
     addPronunciationMistake,
     setLiveSpeechTranscript,
     setMockTestProgress,
-    dialogueTurns,
-    setAiVocabHints,
-    setIsLoadingVocabHints,
     guestTrialTurns,
     incrementGuestTrialTurns,
     openAuthModal,
@@ -45,11 +42,32 @@ export const HoldSpaceToTalk: React.FC = () => {
   const audioAnalyzer = useAudioAnalyzer();
   const transcriptBufferRef = useRef('');
   const isHoldingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const micStartTokenRef = useRef(0);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
   const currentSessionIdRef = useRef<string>(
     typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `session-${Date.now()}`
   );
   const lastReplayTimeRef = useRef<number>(0);
+  const vadSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleVadSilenceSubmit = useCallback(() => {
+    if (vadSilenceTimerRef.current) {
+      clearTimeout(vadSilenceTimerRef.current);
+      vadSilenceTimerRef.current = null;
+    }
+    if (!useTamSpeakStore.getState().isAutoVadEnabled || !isHoldingRef.current) {
+      return;
+    }
+    if (SpeechNoiseFilter.hasSubstantialSpeechForVad(transcriptBufferRef.current)) {
+      vadSilenceTimerRef.current = setTimeout(() => {
+        vadSilenceTimerRef.current = null;
+        if (isHoldingRef.current && useTamSpeakStore.getState().orbState === 'listening') {
+          void stopVoiceInputRef.current();
+        }
+      }, 2000);
+    }
+  }, []);
 
   const startVoiceInput = useCallback(async () => {
     if (isHoldingRef.current) return;
@@ -62,7 +80,13 @@ export const HoldSpaceToTalk: React.FC = () => {
       return;
     }
     isHoldingRef.current = true;
+    const startToken = ++micStartTokenRef.current;
+
     await SharedAudioContext.unlock();
+    if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+      return;
+    }
+
     setIsHolding(true);
     setOrbState('listening');
 
@@ -79,7 +103,7 @@ export const HoldSpaceToTalk: React.FC = () => {
     // 1. Zero Learning Curve: Auto-pick starter topic if none selected
     let currentSessionId = activeSession?.id;
     let currentTopicId = activeTopic?.id;
-    const currentUserId = user?.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : 'guest-user');
+    const currentUserId = user?.id || 'guest-user';
 
     if (!activeTopic) {
       currentTopicId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `topic-${Date.now()}`;
@@ -113,6 +137,9 @@ export const HoldSpaceToTalk: React.FC = () => {
       } catch (err) {
         console.warn('Session save local fallback:', err);
       }
+      if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+        return;
+      }
 
       setActiveSession({
         id: currentSessionId,
@@ -121,11 +148,11 @@ export const HoldSpaceToTalk: React.FC = () => {
         mode: 'daily_conversation',
         status: 'recording',
         durationSeconds: 0,
-        overallScore: 7.0,
-        pronunciationScore: 7.0,
-        fluencyScore: 7.0,
-        lexicalScore: 7.0,
-        grammarScore: 7.0,
+        overallScore: null,
+        pronunciationScore: null,
+        fluencyScore: null,
+        lexicalScore: null,
+        grammarScore: null,
         wordsPerMinute: 0,
         hesitationCount: 0,
         transcriptDialogue: [],
@@ -138,9 +165,23 @@ export const HoldSpaceToTalk: React.FC = () => {
     try {
       // 3. Start Web Audio Analyzer (RMS + Hesitation Detector)
       const micStream = await audioAnalyzer.startAnalyzing();
+      if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+        micStream.getTracks().forEach((track) => {
+          try { track.stop(); } catch { /* noop */ }
+        });
+        audioAnalyzer.stopAnalyzing(0);
+        return;
+      }
 
       // 4. Start MediaRecorder
       await container.audioRecorderEngine.start(micStream);
+      if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
+        void container.audioRecorderEngine
+          .stop(currentUserId, currentSessionId)
+          .catch(() => {});
+        audioAnalyzer.stopAnalyzing(0);
+        return;
+      }
 
       // 5. Start Web Speech STT
       transcriptBufferRef.current = '';
@@ -148,13 +189,15 @@ export const HoldSpaceToTalk: React.FC = () => {
         activeAbortControllerRef.current.abort();
         activeAbortControllerRef.current = null;
       }
-      currentSessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : '';
+      currentSessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `turn-${Date.now()}`;
       setLiveSpeechTranscript('');
       container.speechSTTEngine.start({
         onUpdate: (finalText, interimText) => {
+          if (!isHoldingRef.current || !isMountedRef.current) return;
           const combined = `${finalText} ${interimText}`.trim();
           transcriptBufferRef.current = combined;
           setLiveSpeechTranscript(combined);
+          scheduleVadSilenceSubmit();
         },
         onError: (err) => {
           console.warn('Speech recognition warning:', err);
@@ -162,6 +205,7 @@ export const HoldSpaceToTalk: React.FC = () => {
       });
     } catch (err: any) {
       console.error('Failed to access microphone or start STT:', err);
+      audioAnalyzer.stopAnalyzing(0);
       setOrbState('idle');
       setIsHolding(false);
       isHoldingRef.current = false;
@@ -169,17 +213,22 @@ export const HoldSpaceToTalk: React.FC = () => {
         activeAbortControllerRef.current.abort();
         activeAbortControllerRef.current = null;
       }
-      currentSessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : '';
+      currentSessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `turn-${Date.now()}`;
       setLiveSpeechTranscript('');
       if (err?.name === 'NotAllowedError' || err?.message?.toLowerCase().includes('permission')) {
         alert('Microphone permission was denied. Please allow microphone access in your browser settings to practice speaking.');
       }
     }
-  }, [activeSession, activeTopic, audioAnalyzer, guestTrialTurns, openAuthModal, setActiveSession, setActiveTopic, setLiveSpeechTranscript, setOrbState, setRightPanelTab, user]);
+  }, [activeSession, activeTopic, audioAnalyzer, guestTrialTurns, openAuthModal, scheduleVadSilenceSubmit, setActiveSession, setActiveTopic, setLiveSpeechTranscript, setOrbState, setRightPanelTab, user]);
 
   const stopVoiceInput = useCallback(async () => {
     if (!isHoldingRef.current) return;
     isHoldingRef.current = false;
+    micStartTokenRef.current += 1;
+    if (vadSilenceTimerRef.current) {
+      clearTimeout(vadSilenceTimerRef.current);
+      vadSilenceTimerRef.current = null;
+    }
     setIsHolding(false);
     setOrbState('thinking');
 
@@ -190,8 +239,8 @@ export const HoldSpaceToTalk: React.FC = () => {
     // 2. Stop Audio Analyzer & calculate WPM
     const wordCount = spokenTranscript.split(/\s+/).filter(Boolean).length;
     // 3. Stop MediaRecorder and commit Blob to Dexie
-    const userId = user?.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : 'guest-user');
-    const sessionId = activeSession?.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `session-${Date.now()}`);
+    const userId = user?.id || 'guest-user';
+    const sessionId = activeSession?.id || `session-${Date.now()}`;
 
     let recResult: { recordingId: string; blob: Blob; mimeType: string; durationSeconds: number } | null = null;
     try {
@@ -201,6 +250,7 @@ export const HoldSpaceToTalk: React.FC = () => {
     }
 
     const analyzerStats = audioAnalyzer.stopAnalyzing(wordCount);
+    if (!isMountedRef.current) return;
 
     if (!recResult?.blob || recResult.blob.size === 0 || recResult.durationSeconds < 0.5 || analyzerStats.peakLevel < 0.02) {
       setLastAIMessage('Không nghe thấy giọng nói. Hãy giữ nút và nói rõ hơn vào micro.');
@@ -208,25 +258,17 @@ export const HoldSpaceToTalk: React.FC = () => {
       return;
     }
 
-    if (!spokenTranscript.trim() && !recResult?.blob) {
-      setLastAIMessage("Could not detect clear speech. Please hold the Space bar while speaking into your microphone.");
-      setOrbState('idle');
-      return;
-    }
-
-    const audioUrl = recResult?.blob ? URL.createObjectURL(recResult.blob) : undefined;
-    const actualDurationSeconds = recResult?.durationSeconds || Math.max(1, analyzerStats.durationSeconds);
+    const actualDurationSeconds = recResult.durationSeconds || Math.max(1, analyzerStats.durationSeconds);
 
     // Accidental Noise & Murmur Filter
-    const validation = spokenTranscript.trim()
-      ? SpeechNoiseFilter.validateSpeech(spokenTranscript, actualDurationSeconds)
-      : { isValid: true, cleanedText: '' };
-    if (!validation.isValid && !recResult?.blob) {
+    const validation = SpeechNoiseFilter.validateSpeech(spokenTranscript, actualDurationSeconds);
+    if (!validation.isValid) {
       console.warn('Ignored accidental noise or unintelligible speech:', validation.reason, spokenTranscript);
       setOrbState('idle');
       return;
     }
-    spokenTranscript = validation.isValid ? validation.cleanedText : spokenTranscript;
+    spokenTranscript = validation.cleanedText;
+    const audioUrl = URL.createObjectURL(recResult.blob);
     const guestTrialTurn = !user ? incrementGuestTrialTurns() : null;
 
     // 4. Optimistic UI: Append User Dialogue Turn immediately (0ms latency feedback)
@@ -236,7 +278,7 @@ export const HoldSpaceToTalk: React.FC = () => {
       speaker: 'user',
       text: spokenTranscript,
       timestampSeconds: Math.round(actualDurationSeconds),
-      audioBlobId: recResult?.recordingId,
+      audioBlobId: recResult.recordingId,
       audioUrl,
       actualDurationSeconds,
       hesitationsDetected: analyzerStats.hesitations.length,
@@ -294,14 +336,14 @@ export const HoldSpaceToTalk: React.FC = () => {
         topicTitle: topicName,
         currentQuestion: promptToEvaluate,
         userAnswer: spokenTranscript,
-        audioBlob: recResult?.blob,
+        audioBlob: recResult.blob,
         nextPlannedQuestion: plannedNextQuestion || undefined,
         isFullMock: Boolean(currentMock),
         partName: activePart,
       });
 
-      // Async Race Condition Check: If user switched topic or view while AI was formulating response, drop result safely
-      if (turnSessionId !== currentSessionIdRef.current) {
+      // Async Race Condition Check: If aborted, switched topic, or unmounted while AI was formulating response, drop result safely
+      if (abortController.signal.aborted || turnSessionId !== currentSessionIdRef.current || !isMountedRef.current) {
         return;
       }
 
@@ -313,21 +355,22 @@ export const HoldSpaceToTalk: React.FC = () => {
         suggestedAlternative: string;
       }> = [];
 
-      if (turnResult.mistakes && turnResult.mistakes.length > 0) {
+      if (Array.isArray(turnResult.mistakes) && turnResult.mistakes.length > 0) {
         turnResult.mistakes.forEach((m) => {
+          if (!m || typeof m.word !== 'string' || !m.word.trim()) return;
           if (!detectedMistakes.some((d) => d.word.toLowerCase() === m.word.toLowerCase())) {
             detectedMistakes.push({
               word: m.word,
-              ipa: m.ipa,
-              reason: m.reason,
-              suggestedAlternative: m.suggestedAlternative,
+              ipa: m.ipa || '',
+              reason: m.reason || '',
+              suggestedAlternative: m.suggestedAlternative || '',
             });
             addPronunciationMistake({
               word: m.word,
-              ipa: m.ipa,
+              ipa: m.ipa || '',
               contextSentence: spokenTranscript,
-              errorReason: m.reason,
-              suggestedAlternative: m.suggestedAlternative,
+              errorReason: m.reason || '',
+              suggestedAlternative: m.suggestedAlternative || '',
               topicTitle: topicName,
             });
           }
@@ -367,13 +410,20 @@ export const HoldSpaceToTalk: React.FC = () => {
 
       // 10. Speak AI reply via TTS
       container.speechTTSEngine.speak(replyText, {
-        onEnd: () => setOrbState('idle'),
-        onError: () => setOrbState('idle'),
+        onEnd: () => {
+          if (isMountedRef.current) setOrbState('idle');
+        },
+        onError: () => {
+          if (isMountedRef.current) setOrbState('idle');
+        },
       });
       if (guestTrialTurn !== null && guestTrialTurn >= 4) {
         openAuthModal('signup', true);
       }
     } catch (err) {
+      if (abortController.signal.aborted || turnSessionId !== currentSessionIdRef.current || !isMountedRef.current) {
+        return;
+      }
       console.error('AI examiner turn error:', err);
       setOrbState('idle');
       const errorMsg =
@@ -394,12 +444,9 @@ export const HoldSpaceToTalk: React.FC = () => {
     addPronunciationMistake,
     audioAnalyzer,
     currentExaminerPrompt,
-    dialogueTurns,
     lastAIMessage,
     setActivePart,
-    setAiVocabHints,
     setCurrentExaminerPrompt,
-    setIsLoadingVocabHints,
     setLastAIMessage,
     setMockTestProgress,
     incrementGuestTrialTurns,
@@ -440,7 +487,12 @@ export const HoldSpaceToTalk: React.FC = () => {
         return;
       }
 
-      if (useTamSpeakStore.getState().topicChangeWarningModalOpen) {
+      const storeState = useTamSpeakStore.getState();
+      if (
+        storeState.topicChangeWarningModalOpen ||
+        storeState.revealWarningModalOpen ||
+        storeState.authModalOpen
+      ) {
         return;
       }
 
@@ -502,26 +554,33 @@ export const HoldSpaceToTalk: React.FC = () => {
     };
   }, [toggleHideLastMessage]);
 
-  // Auto VAD Hands-Free Flow with Echo Lock
-  const vadSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const orbState = useTamSpeakStore((s) => s.orbState);
 
-  // Unmount Cleanup: strictly abort any ongoing recognition, silence timers and reset hot-mic ONCE on unmount
+  // Unmount Cleanup: strictly abort any ongoing recognition, recorders, TTS, silence timers and reset hot-mic ONCE on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      isHoldingRef.current = false;
+      micStartTokenRef.current += 1;
       if (vadSilenceTimerRef.current) {
         clearTimeout(vadSilenceTimerRef.current);
         vadSilenceTimerRef.current = null;
       }
-      isHoldingRef.current = false;
+      container.speechTTSEngine.stop();
       container.speechSTTEngine.stop();
       container.speechSTTEngine.abort();
+      void container.audioRecorderEngine
+        .stop(useTamSpeakStore.getState().user?.id || 'guest-user', currentSessionIdRef.current || 'unmount')
+        .catch(() => {});
       audioAnalyzerRef.current.stopAnalyzing(0);
       if (activeAbortControllerRef.current) {
         activeAbortControllerRef.current.abort();
         activeAbortControllerRef.current = null;
       }
-      currentSessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : '';
+      currentSessionIdRef.current = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `turn-unmount-${Date.now()}`;
+      useTamSpeakStore.getState().setOrbState('idle');
+      useTamSpeakStore.getState().setLiveSpeechTranscript('');
     };
   }, []);
 
@@ -542,26 +601,6 @@ export const HoldSpaceToTalk: React.FC = () => {
     }
   }, [isAutoVadEnabled, orbState]);
 
-  // VAD Auto-Submit when silence follows substantial speech
-  useEffect(() => {
-    if (!isAutoVadEnabled || !isHoldingRef.current || orbState !== 'listening') {
-      return;
-    }
-
-    if (SpeechNoiseFilter.hasSubstantialSpeechForVad(transcriptBufferRef.current)) {
-      if (vadSilenceTimerRef.current) clearTimeout(vadSilenceTimerRef.current);
-      vadSilenceTimerRef.current = setTimeout(() => {
-        if (isHoldingRef.current && orbState === 'listening') {
-          stopVoiceInputRef.current();
-        }
-      }, 2000);
-    }
-
-    return () => {
-      if (vadSilenceTimerRef.current) clearTimeout(vadSilenceTimerRef.current);
-    };
-  }, [isAutoVadEnabled, orbState]);
-
   // Replay AI audio prompt
   const handleReplayPrompt = () => {
     const textToSpeak = currentExaminerPrompt || lastAIMessage;
@@ -569,8 +608,12 @@ export const HoldSpaceToTalk: React.FC = () => {
       container.speechTTSEngine.stop();
       setOrbState('speaking');
       container.speechTTSEngine.speak(textToSpeak, {
-        onEnd: () => setOrbState('idle'),
-        onError: () => setOrbState('idle'),
+        onEnd: () => {
+          if (isMountedRef.current) setOrbState('idle');
+        },
+        onError: () => {
+          if (isMountedRef.current) setOrbState('idle');
+        },
       });
     }
   };
@@ -606,11 +649,29 @@ export const HoldSpaceToTalk: React.FC = () => {
         {/* Push-To-Talk Button (Hold Space or Hold Touch) */}
         <button
           type="button"
-          onMouseDown={startVoiceInput}
-          onMouseUp={stopVoiceInput}
-          onTouchStart={(event) => { event.preventDefault(); void startVoiceInput(); }}
-          onTouchEnd={stopVoiceInput}
-          onTouchCancel={stopVoiceInput}
+          onPointerDown={(event) => {
+            event.preventDefault();
+            try {
+              event.currentTarget.setPointerCapture(event.pointerId);
+            } catch {
+              // ignore
+            }
+            void startVoiceInput();
+          }}
+          onPointerUp={(event) => {
+            event.preventDefault();
+            try {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                event.currentTarget.releasePointerCapture(event.pointerId);
+              }
+            } catch {
+              // ignore
+            }
+            void stopVoiceInput();
+          }}
+          onPointerCancel={() => {
+            void stopVoiceInput();
+          }}
           onContextMenu={(event) => event.preventDefault()}
           className={`touch-none select-none [-webkit-touch-callout:none] [-webkit-user-select:none] flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 sm:px-8 py-3.5 sm:py-4 rounded-2xl font-bold text-xs tracking-wide transition-all shadow-md active-press border ${
             isHolding

@@ -4,6 +4,7 @@ import { useTamSpeakStore } from '../../store';
 import { container } from '../../../di/DIContainer';
 import { aiService } from '../../../infrastructure/ai/AIService';
 import { SkillLevel } from '../../../domain/entities/User';
+import { PracticeSession } from '../../../domain/entities/PracticeSession';
 
 interface CustomTopicBuilderProps {
   onBack: () => void;
@@ -14,6 +15,14 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
   const {
     user,
     setActiveTopic,
+    setActiveTopicTitle,
+    setActivePart,
+    setActiveSession,
+    setMockTestProgress,
+    setRightPanelTab,
+    clearDialogueTurns,
+    addPronunciationMistake,
+    setHasShownRevealWarningInSession,
     setOrbState,
     setLastAIMessage,
     setCurrentExaminerPrompt,
@@ -23,7 +32,6 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [contextPrompt, setContextPrompt] = useState('');
   const [aiRole, setAiRole] = useState('Interviewer');
   const [userRole, setUserRole] = useState('Candidate');
   const [keywordInput, setKeywordInput] = useState('');
@@ -51,11 +59,12 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
     setErrorMessage(null);
 
     try {
+      const userId = user?.id || 'guest-user';
       const topicDto = await container.createCustomTopicUseCase.execute({
-        userId: user?.id || 'guest-user',
+        userId,
         title,
         description,
-        contextPrompt: contextPrompt || description,
+        contextPrompt: description,
         aiRole,
         userRole,
         targetKeywords: keywords,
@@ -76,8 +85,68 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
         createdAt: topicDto.createdAt,
       });
 
-      // Activate topic in state
+      // Preserve any existing mistakes before resetting the dialogue session
+      const previousTurns = useTamSpeakStore.getState().dialogueTurns;
+      const previousTopicTitle = useTamSpeakStore.getState().activeTopicTitle || topicDto.title;
+      previousTurns.forEach((turn) => {
+        turn.mistakes?.forEach((m) => {
+          addPronunciationMistake({
+            word: m.word,
+            ipa: m.ipa,
+            contextSentence: turn.text,
+            errorReason: m.reason,
+            suggestedAlternative: m.suggestedAlternative,
+            topicTitle: previousTopicTitle,
+          });
+        });
+      });
+
+      clearDialogueTurns();
+      setHasShownRevealWarningInSession(false);
+      setMockTestProgress(null);
+
+      // Activate topic & new session in state
       setActiveTopic(topicDto);
+      setActiveTopicTitle(topicDto.title);
+      setActivePart('roleplay');
+
+      const sessionId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `sess-${Date.now()}`;
+      setActiveSession({
+        id: sessionId,
+        userId,
+        topicId: topicDto.id,
+        mode: 'custom_roleplay',
+        status: 'recording',
+        durationSeconds: 0,
+        overallScore: null,
+        pronunciationScore: null,
+        fluencyScore: null,
+        lexicalScore: null,
+        grammarScore: null,
+        wordsPerMinute: 0,
+        hesitationCount: 0,
+        transcriptDialogue: [],
+        detailedFeedback: null,
+        aiProviderUsed: null,
+        createdAt: new Date().toISOString(),
+      });
+      try {
+        const newSession = PracticeSession.create({
+          id: sessionId,
+          userId,
+          mode: 'custom_roleplay',
+          topicId: topicDto.id,
+        });
+        newSession.startRecording();
+        void container.sessionRepository
+          .save(newSession)
+          .catch((saveErr) => console.warn('Custom topic session save notice:', saveErr));
+      } catch (saveErr) {
+        console.warn('Custom topic session save notice:', saveErr);
+      }
 
       // 100% Dynamic AI Roleplay initial greeting via Gemini
       let greeting = '';
@@ -101,6 +170,7 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
         timestampSeconds: 0,
       });
 
+      setRightPanelTab('qna');
       setOrbState('speaking');
       container.speechTTSEngine.speak(greeting, {
         onEnd: () => setOrbState('idle'),
@@ -200,10 +270,7 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
             required
             rows={3}
             value={description}
-            onChange={(e) => {
-              setDescription(e.target.value);
-              if (!contextPrompt) setContextPrompt(e.target.value);
-            }}
+            onChange={(e) => setDescription(e.target.value)}
             placeholder="Paste Job Description, situation context, or background requirements here..."
             className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-hidden focus:ring-2 focus:ring-teal-500 text-xs resize-none"
           />

@@ -19,6 +19,22 @@ export const convertBandToCEFR = (band: number): 'a2' | 'b1' | 'b2' | 'c1' | 'c2
   return 'c2';
 };
 
+export const formatCEFRBadgeLabel = (band: number): string => {
+  const cefr = convertBandToCEFR(band);
+  switch (cefr) {
+    case 'a2':
+      return 'A2 Elementary';
+    case 'b1':
+      return 'B1 Intermediate';
+    case 'b2':
+      return 'B2 Upper-Intermediate';
+    case 'c1':
+      return 'C1 Advanced';
+    case 'c2':
+      return 'C2 Mastery';
+  }
+};
+
 export const ScoringTab: React.FC = () => {
   const { activeSession, setActiveSession, dialogueTurns, activeTopic, user, setUser } = useTamSpeakStore();
   const [evaluating, setEvaluating] = useState(false);
@@ -50,7 +66,7 @@ export const ScoringTab: React.FC = () => {
   );
 
   useEffect(() => {
-    if (!activeSession?.overallScore) {
+    if (activeSession?.overallScore == null) {
       setEvaluationData(null);
       return;
     }
@@ -65,7 +81,17 @@ export const ScoringTab: React.FC = () => {
       strengths: activeSession.detailedFeedback?.strengths ?? [],
       weaknesses: activeSession.detailedFeedback?.weaknesses ?? [],
     });
-  }, [activeSession?.id]);
+  }, [
+    activeSession?.id,
+    activeSession?.overallScore,
+    activeSession?.fluencyScore,
+    activeSession?.pronunciationScore,
+    activeSession?.lexicalScore,
+    activeSession?.grammarScore,
+    activeSession?.wordsPerMinute,
+    activeSession?.hesitationCount,
+    activeSession?.detailedFeedback,
+  ]);
 
   const userTurns = dialogueTurns.filter((d) => d.speaker === 'user');
   const totalUserWords = userTurns.reduce(
@@ -270,7 +296,7 @@ export const ScoringTab: React.FC = () => {
                 <span className="text-teal-200 text-xs font-medium">/ 9.0</span>
               </div>
               <span className="text-[10px] text-teal-100 mt-1 block">
-                CEFR Equivalent: {evaluationData.overallScore >= 8 ? 'C1/C2 Advanced' : evaluationData.overallScore >= 6.5 ? 'B2 Upper-Intermediate' : 'B1 Intermediate'}
+                CEFR Equivalent: {formatCEFRBadgeLabel(evaluationData.overallScore)}
               </span>
             </div>
 
