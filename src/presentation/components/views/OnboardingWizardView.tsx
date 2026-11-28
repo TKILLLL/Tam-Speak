@@ -261,6 +261,7 @@ export const OnboardingWizardView: React.FC = () => {
           display_name: updatedProfile.displayName,
           target_band: updatedProfile.targetBand,
           current_level: updatedProfile.currentLevel,
+          has_completed_onboarding: true,
         })
         .eq('id', user.id)
         .then(({ error }) => {

@@ -17,6 +17,7 @@ interface ProfileRow {
   last_practice_date: string | null;
   total_practice_minutes: number | null;
   role?: string | null;
+  has_completed_onboarding?: boolean | null;
   created_at: string;
   updated_at: string;
 }
