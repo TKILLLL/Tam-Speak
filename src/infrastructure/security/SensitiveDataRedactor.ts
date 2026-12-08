@@ -32,19 +32,19 @@ export class SensitiveDataRedactor {
     },
     {
       name: 'JWT Bearer Token',
-      regex: /Bearer\s+eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g,
+      regex: /Bearer\s+eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/gi,
     },
     {
       name: 'General Bearer Token',
-      regex: /Bearer\s+[a-zA-Z0-9_\-\.]{20,}/g,
+      regex: /Bearer\s+[a-zA-Z0-9_\-\.]{20,}/gi,
     },
     {
       name: 'URL Query Secret Parameter',
-      regex: /([?&](?:api_?key|key|token|access_token|secret)=)([^&\s"']+)/gi,
+      regex: /([?&](?:api_?key|key|(?:access_|refresh_|id_|auth_)?token|(?:client_)?secret)=)([^&\s"']+)/gi,
     },
     {
       name: 'Password in JSON',
-      regex: /"password"\s*:\s*"[^"]+"/gi,
+      regex: /"password"\s*:\s*"(?:[^"\\]|\\.)*"/gi,
     },
   ];
 
@@ -95,7 +95,7 @@ export class SensitiveDataRedactor {
         if (name === 'URL Query Secret Parameter' && typeof group1 === 'string') {
           return `${group1}[REDACTED]`;
         }
-        if (match.startsWith('Bearer ')) {
+        if (/^bearer\s+/i.test(match)) {
           return 'Bearer [REDACTED_TOKEN]';
         }
 
@@ -166,7 +166,7 @@ export class SensitiveDataRedactor {
           } else {
             result[key] = SensitiveDataRedactor.redactString(value);
             if (result[key] === value) {
-              if (value.length > 8) {
+              if (value.length >= 16) {
                 const prefix = value.slice(0, 4);
                 const suffix = value.slice(-3);
                 result[key] = `${prefix}...[REDACTED]...${suffix}`;

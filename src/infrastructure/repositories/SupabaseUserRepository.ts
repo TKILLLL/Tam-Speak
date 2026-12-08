@@ -5,6 +5,7 @@ import { EmailAddress } from '../../domain/value-objects/EmailAddress';
 import { BandScore } from '../../domain/value-objects/BandScore';
 import { isSupabaseConfigured } from '../database/supabase/supabaseClient';
 import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
+import { RepositoryReadCache } from './RepositoryReadCache';
 
 interface ProfileRow {
   id: string;
@@ -23,7 +24,13 @@ interface ProfileRow {
 }
 
 export class SupabaseUserRepository implements IUserRepository {
+  private readonly readCache = new RepositoryReadCache(5_000);
+
   constructor(private readonly client: SupabaseClient) {}
+
+  public clearMemoryCache(): void {
+    this.readCache.invalidateAll();
+  }
 
   private isValidUUID(str: string): boolean {
     if (!str || typeof str !== 'string') return false;
@@ -37,22 +44,30 @@ export class SupabaseUserRepository implements IUserRepository {
       return null;
     }
 
-    try {
-      const { data, error } = await this.client
-        .from('profiles')
-        .select('*')
-        .eq('id', id)
-        .maybeSingle<ProfileRow>();
+    const cacheKey = `findById:${id.trim()}`;
+    return await this.readCache.getOrLoad(cacheKey, async () => {
+      try {
+        const { data, error } = await this.client
+          .from('profiles')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle<ProfileRow>();
 
-      if (error || !data) return null;
-      return this.mapToDomain(data);
-    } catch (err) {
-      console.warn(
-        'SupabaseUserRepository.findById failed:',
-        SensitiveDataRedactor.redactString((err as Error)?.message || '')
-      );
-      return null;
-    }
+        if (error) {
+          return { value: null, cacheable: false };
+        }
+        if (!data) {
+          return { value: null, cacheable: true };
+        }
+        return { value: this.mapToDomain(data), cacheable: true };
+      } catch (err) {
+        console.warn(
+          'SupabaseUserRepository.findById failed:',
+          SensitiveDataRedactor.redactString((err as Error)?.message || '')
+        );
+        return { value: null, cacheable: false };
+      }
+    });
   }
 
   public async findByEmail(email: EmailAddress): Promise<User | null> {
@@ -60,25 +75,36 @@ export class SupabaseUserRepository implements IUserRepository {
       return null;
     }
 
-    try {
-      const { data, error } = await this.client
-        .from('profiles')
-        .select('*')
-        .eq('email', email.getValue())
-        .maybeSingle<ProfileRow>();
+    const normalizedEmail = email.getValue().toLowerCase();
+    const cacheKey = `findByEmail:${normalizedEmail}`;
+    return await this.readCache.getOrLoad(cacheKey, async () => {
+      try {
+        const { data, error } = await this.client
+          .from('profiles')
+          .select('*')
+          .eq('email', email.getValue())
+          .maybeSingle<ProfileRow>();
 
-      if (error || !data) return null;
-      return this.mapToDomain(data);
-    } catch (err) {
-      console.warn(
-        'SupabaseUserRepository.findByEmail failed:',
-        SensitiveDataRedactor.redactString((err as Error)?.message || '')
-      );
-      return null;
-    }
+        if (error) {
+          return { value: null, cacheable: false };
+        }
+        if (!data) {
+          return { value: null, cacheable: true };
+        }
+        return { value: this.mapToDomain(data), cacheable: true };
+      } catch (err) {
+        console.warn(
+          'SupabaseUserRepository.findByEmail failed:',
+          SensitiveDataRedactor.redactString((err as Error)?.message || '')
+        );
+        return { value: null, cacheable: false };
+      }
+    });
   }
 
   public async save(user: User): Promise<void> {
+    this.readCache.invalidateAll();
+
     if (!isSupabaseConfigured() || !this.isValidUUID(user.id)) {
       return;
     }
@@ -93,10 +119,14 @@ export class SupabaseUserRepository implements IUserRepository {
       throw new Error(
         `Failed to save user: ${SensitiveDataRedactor.redactString((err as Error)?.message || 'Unknown error')}`
       );
+    } finally {
+      this.readCache.invalidateAll();
     }
   }
 
   public async update(user: User): Promise<void> {
+    this.readCache.invalidateAll();
+
     if (!isSupabaseConfigured() || !this.isValidUUID(user.id)) {
       return;
     }
@@ -115,6 +145,8 @@ export class SupabaseUserRepository implements IUserRepository {
       throw new Error(
         `Failed to update user: ${SensitiveDataRedactor.redactString((err as Error)?.message || 'Unknown error')}`
       );
+    } finally {
+      this.readCache.invalidateAll();
     }
   }
 

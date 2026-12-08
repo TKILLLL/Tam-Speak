@@ -61,10 +61,11 @@ export class PromptSecurityGuard {
    * Escapes dangerous XML characters inside the payload.
    */
   public static isolateUserInput(rawInput: string): string {
-    PromptSecurityGuard.validateUserInput(rawInput);
+    const safeInput = typeof rawInput === 'string' ? rawInput : '';
+    PromptSecurityGuard.validateUserInput(safeInput);
 
     // Escape XML special characters to prevent tag breakout
-    const escaped = rawInput
+    const escaped = safeInput
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
@@ -190,6 +191,14 @@ export class PromptSecurityGuard {
     let cleaned = rawText.trim();
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
 
+    if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+      try {
+        return JSON.parse(cleaned) as T;
+      } catch {
+        // fall through to balanced-brace extraction & trailing-comma recovery
+      }
+    }
+
     const candidates = PromptSecurityGuard.extractJsonCandidates(cleaned);
     for (const candidate of candidates) {
       try {
@@ -217,7 +226,7 @@ export class PromptSecurityGuard {
     }
 
     const parsed = PromptSecurityGuard.cleanAndParseJSON<T>(rawAiResponse);
-    if (!parsed) {
+    if (parsed === null || parsed === undefined) {
       throw new Error(`Failed to parse AI response as JSON. Raw: ${rawAiResponse.slice(0, 200)}...`);
     }
 

@@ -95,7 +95,10 @@ export class TamSpeakDexieDatabase extends Dexie {
       sessionId: params.sessionId,
       audioBlob: params.audioBlob,
       mimeType: params.mimeType,
-      durationSeconds: params.durationSeconds,
+      durationSeconds: Math.max(
+        0,
+        Number.isFinite(params.durationSeconds) ? params.durationSeconds : 0
+      ),
       recordedAt,
       isBookmarked: params.isBookmarked ?? false,
       ttlExpiresAt,
@@ -107,7 +110,7 @@ export class TamSpeakDexieDatabase extends Dexie {
     } catch (err) {
       const errorName = (err as { name?: string })?.name || '';
       if (errorName === 'QuotaExceededError') {
-        await this.purgeExpiredAudioRecordings(params.userId);
+        await this.purgeExpiredAudioRecordings();
         try {
           await this.audioRecordings.put(record);
           return record.id;
@@ -156,21 +159,22 @@ export class TamSpeakDexieDatabase extends Dexie {
   public async purgeExpiredAudioRecordings(userId?: string): Promise<number> {
     try {
       const now = new Date();
-      let query = this.audioRecordings.toCollection();
+      const expiredIds = userId
+        ? await this.audioRecordings
+            .where('userId')
+            .equals(userId)
+            .filter((rec) => !rec.isBookmarked && rec.ttlExpiresAt <= now)
+            .primaryKeys()
+        : await this.audioRecordings
+            .where('ttlExpiresAt')
+            .belowOrEqual(now)
+            .filter((rec) => !rec.isBookmarked)
+            .primaryKeys();
 
-      if (userId) {
-        query = this.audioRecordings.where('userId').equals(userId);
-      }
-
-      const expiredRecords = await query
-        .filter((rec) => !rec.isBookmarked && rec.ttlExpiresAt <= now)
-        .toArray();
-
-      if (expiredRecords.length === 0) {
+      if (expiredIds.length === 0) {
         return 0;
       }
 
-      const expiredIds = expiredRecords.map((r) => r.id);
       await this.audioRecordings.bulkDelete(expiredIds);
       return expiredIds.length;
     } catch (err) {

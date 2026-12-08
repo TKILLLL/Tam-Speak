@@ -5,6 +5,7 @@ import { SkillLevel } from '../../domain/entities/User';
 import { isSupabaseConfigured } from '../database/supabase/supabaseClient';
 import { UserStorageService } from '../security/UserStorageService';
 import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
+import { RepositoryReadCache } from './RepositoryReadCache';
 
 interface CustomTopicRow {
   id: string;
@@ -23,11 +24,13 @@ interface CustomTopicRow {
 
 export class SupabaseTopicRepository implements ITopicRepository {
   private readonly inMemoryTopics = new Map<string, CustomTopic>();
+  private readonly readCache = new RepositoryReadCache(5_000);
 
   constructor(private readonly client: SupabaseClient) {}
 
   public clearMemoryCache(): void {
     this.inMemoryTopics.clear();
+    this.readCache.invalidateAll();
   }
 
   private isValidUUID(str: string): boolean {
@@ -53,73 +56,92 @@ export class SupabaseTopicRepository implements ITopicRepository {
       return null;
     }
 
-    try {
-      const { data, error } = await this.client
-        .from('custom_topics')
-        .select('*')
-        .eq('id', id)
-        .maybeSingle<CustomTopicRow>();
+    const cacheKey = `findById:${id}:${userId ? UserStorageService.normalizeUserId(userId) : ''}`;
+    return await this.readCache.getOrLoad(cacheKey, async (isCurrent) => {
+      try {
+        const { data, error } = await this.client
+          .from('custom_topics')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle<CustomTopicRow>();
 
-      if (error || !data) return null;
-      const topic = this.mapToDomain(data);
-      if (
-        userId &&
-        !topic.isPublic &&
-        UserStorageService.normalizeUserId(topic.userId) !== UserStorageService.normalizeUserId(userId)
-      ) {
-        return null;
+        if (error) {
+          return { value: null, cacheable: false };
+        }
+        if (!data) {
+          return { value: null, cacheable: true };
+        }
+        const topic = this.mapToDomain(data);
+        if (
+          userId &&
+          !topic.isPublic &&
+          UserStorageService.normalizeUserId(topic.userId) !== UserStorageService.normalizeUserId(userId)
+        ) {
+          return { value: null, cacheable: true };
+        }
+        if (isCurrent()) {
+          this.inMemoryTopics.set(topic.id, topic);
+        }
+        return { value: topic, cacheable: true };
+      } catch {
+        return { value: null, cacheable: false };
       }
-      this.inMemoryTopics.set(topic.id, topic);
-      return topic;
-    } catch {
-      return null;
-    }
+    });
   }
 
   public async findByUserId(userId: string): Promise<CustomTopic[]> {
     const normalizedUser = UserStorageService.normalizeUserId(userId);
-    const memoryMatches = Array.from(this.inMemoryTopics.values()).filter(
-      (t) => UserStorageService.normalizeUserId(t.userId) === normalizedUser
-    );
+    const cacheKey = `findByUserId:${normalizedUser}`;
 
-    if (!isSupabaseConfigured() || !this.isValidUUID(userId)) {
-      return memoryMatches;
-    }
+    const topics = await this.readCache.getOrLoad(cacheKey, async (isCurrent) => {
+      const memoryMatches = Array.from(this.inMemoryTopics.values())
+        .filter((t) => UserStorageService.normalizeUserId(t.userId) === normalizedUser)
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
-    try {
-      const { data, error } = await this.client
-        .from('custom_topics')
-        .select('*')
-        .eq('user_id', userId)
-        .order('created_at', { ascending: false })
-        .returns<CustomTopicRow[]>();
+      if (!isSupabaseConfigured() || !this.isValidUUID(userId)) {
+        return { value: memoryMatches, cacheable: false };
+      }
 
-      if (error || !data) {
-        if (error) {
-          console.warn(
-            'Supabase custom_topics query failed:',
-            SensitiveDataRedactor.redactString(error.message)
-          );
+      try {
+        const { data, error } = await this.client
+          .from('custom_topics')
+          .select('*')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .returns<CustomTopicRow[]>();
+
+        if (error || !data) {
+          if (error) {
+            console.warn(
+              'Supabase custom_topics query failed:',
+              SensitiveDataRedactor.redactString(error.message)
+            );
+          }
+          return { value: memoryMatches, cacheable: false };
         }
-        return memoryMatches;
-      }
 
-      const merged = new Map<string, CustomTopic>();
-      for (const localTopic of memoryMatches) {
-        merged.set(localTopic.id, localTopic);
-      }
-      for (const row of data) {
-        const dbTopic = this.mapToDomain(row);
-        this.inMemoryTopics.set(dbTopic.id, dbTopic);
-        merged.set(dbTopic.id, dbTopic);
-      }
+        const merged = new Map<string, CustomTopic>();
+        for (const localTopic of memoryMatches) {
+          merged.set(localTopic.id, localTopic);
+        }
+        for (const row of data) {
+          const dbTopic = this.mapToDomain(row);
+          if (isCurrent()) {
+            this.inMemoryTopics.set(dbTopic.id, dbTopic);
+          }
+          merged.set(dbTopic.id, dbTopic);
+        }
 
-      return Array.from(merged.values()).sort(
-        (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
-      );
-    } catch {
-      return memoryMatches;
-    }
+        const result = Array.from(merged.values()).sort(
+          (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
+        );
+        return { value: result, cacheable: true };
+      } catch {
+        return { value: memoryMatches, cacheable: false };
+      }
+    });
+
+    return [...topics];
   }
 
   public async findPublicTopics(level?: SkillLevel): Promise<CustomTopic[]> {
@@ -129,27 +151,35 @@ export class SupabaseTopicRepository implements ITopicRepository {
       );
     }
 
-    try {
-      let query = this.client
-        .from('custom_topics')
-        .select('*')
-        .eq('is_public', true)
-        .order('created_at', { ascending: false });
+    const cacheKey = `findPublicTopics:${level ?? 'all'}`;
+    const topics = await this.readCache.getOrLoad(cacheKey, async () => {
+      try {
+        let query = this.client
+          .from('custom_topics')
+          .select('*')
+          .eq('is_public', true)
+          .order('created_at', { ascending: false });
 
-      if (level) {
-        query = query.eq('target_level', level);
+        if (level) {
+          query = query.eq('target_level', level);
+        }
+
+        const { data, error } = await query.returns<CustomTopicRow[]>();
+        if (error || !data) {
+          return { value: [] as CustomTopic[], cacheable: false };
+        }
+        return { value: data.map((row) => this.mapToDomain(row)), cacheable: true };
+      } catch {
+        return { value: [] as CustomTopic[], cacheable: false };
       }
+    });
 
-      const { data, error } = await query.returns<CustomTopicRow[]>();
-      if (error || !data) return [];
-      return data.map((row) => this.mapToDomain(row));
-    } catch {
-      return [];
-    }
+    return [...topics];
   }
 
   public async save(topic: CustomTopic): Promise<void> {
     this.inMemoryTopics.set(topic.id, topic);
+    this.readCache.invalidateAll();
 
     if (isSupabaseConfigured() && this.isValidUUID(topic.id) && this.isValidUUID(topic.userId)) {
       try {
@@ -165,12 +195,15 @@ export class SupabaseTopicRepository implements ITopicRepository {
         }
       } catch (err) {
         console.warn('Supabase custom_topics sync error:', err);
+      } finally {
+        this.readCache.invalidateAll();
       }
     }
   }
 
   public async update(topic: CustomTopic): Promise<void> {
     this.inMemoryTopics.set(topic.id, topic);
+    this.readCache.invalidateAll();
 
     if (isSupabaseConfigured() && this.isValidUUID(topic.id) && this.isValidUUID(topic.userId)) {
       try {
@@ -186,12 +219,22 @@ export class SupabaseTopicRepository implements ITopicRepository {
         }
       } catch (err) {
         console.warn('Supabase custom_topics update error:', err);
+      } finally {
+        this.readCache.invalidateAll();
       }
     }
   }
 
   public async delete(id: string, userId: string): Promise<void> {
+    const existing = this.inMemoryTopics.get(id);
+    if (
+      existing &&
+      UserStorageService.normalizeUserId(existing.userId) !== UserStorageService.normalizeUserId(userId)
+    ) {
+      return;
+    }
     this.inMemoryTopics.delete(id);
+    this.readCache.invalidateAll();
 
     if (isSupabaseConfigured() && this.isValidUUID(id) && this.isValidUUID(userId)) {
       try {
@@ -208,6 +251,8 @@ export class SupabaseTopicRepository implements ITopicRepository {
         }
       } catch (err) {
         console.warn('Supabase custom_topics delete error:', err);
+      } finally {
+        this.readCache.invalidateAll();
       }
     }
   }

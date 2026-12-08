@@ -94,9 +94,16 @@ export class TokenBucketRateLimiter {
       return;
     }
 
-    // 3. Token Bucket check
+    // 3. Daily Token Quota check for shared pool users
+    if (bucket.dailyTokensUsed >= this.defaultOptions.dailyTokenQuota) {
+      throw new RateLimitExceededError('Daily AI Quota Exceeded', 86400);
+    }
+
+    // 4. Token Bucket check
     if (bucket.tokens < 1.0) {
-      const waitSeconds = Math.ceil((1.0 - bucket.tokens) / this.defaultOptions.refillRatePerSecond);
+      const refillRate = this.defaultOptions.refillRatePerSecond;
+      const waitSeconds =
+        refillRate > 0 ? Math.ceil((1.0 - bucket.tokens) / refillRate) : 60;
       throw new RateLimitExceededError('AI Request Pipeline', waitSeconds);
     }
 

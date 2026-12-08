@@ -49,6 +49,64 @@ export class UserStorageService {
 
   private static debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private static pendingValues = new Map<string, string>();
+  private static readonly readCache = new Map<string, unknown>();
+  private static cachedStorageRef: Storage | null = null;
+  private static listeningWindowRef: Window | null = null;
+  private static readonly storageEventHandler = (event: StorageEvent): void => {
+    if (
+      event.storageArea &&
+      UserStorageService.cachedStorageRef &&
+      event.storageArea !== UserStorageService.cachedStorageRef
+    ) {
+      return;
+    }
+    if (event.key === null) {
+      UserStorageService.readCache.clear();
+    } else if (typeof event.key === 'string') {
+      UserStorageService.readCache.delete(event.key);
+    }
+  };
+
+  private static ensureCacheCoherent(): Storage | null {
+    const win = typeof window !== 'undefined' ? window : undefined;
+    const storage = win?.localStorage ?? null;
+
+    if (storage !== UserStorageService.cachedStorageRef) {
+      UserStorageService.readCache.clear();
+      UserStorageService.cachedStorageRef = storage;
+    }
+
+    if (
+      win &&
+      typeof win.addEventListener === 'function' &&
+      win !== UserStorageService.listeningWindowRef
+    ) {
+      if (
+        UserStorageService.listeningWindowRef &&
+        typeof UserStorageService.listeningWindowRef.removeEventListener === 'function'
+      ) {
+        try {
+          UserStorageService.listeningWindowRef.removeEventListener(
+            'storage',
+            UserStorageService.storageEventHandler as EventListener
+          );
+        } catch {
+          // ignore
+        }
+      }
+      win.addEventListener('storage', UserStorageService.storageEventHandler as EventListener);
+      UserStorageService.listeningWindowRef = win;
+    }
+
+    return storage;
+  }
+
+  /**
+   * Clears the in-memory read cache (useful on auth boundary resets and tests).
+   */
+  public static clearMemoryCache(): void {
+    UserStorageService.readCache.clear();
+  }
 
   /**
    * Canonicalizes userId so unauthenticated callers ('', null, undefined, 'guest', 'guest-user')
@@ -74,11 +132,13 @@ export class UserStorageService {
    * Purges all legacy global un-isolated keys to eliminate previous data leakage.
    */
   public static runStorageMigrationCleanup(): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    const storage = UserStorageService.ensureCacheCoherent();
+    if (!storage) return;
     try {
       for (const legacyKey of UserStorageService.LEGACY_GLOBAL_KEYS) {
-        if (window.localStorage.getItem(legacyKey) !== null) {
-          window.localStorage.removeItem(legacyKey);
+        if (storage.getItem(legacyKey) !== null) {
+          storage.removeItem(legacyKey);
+          UserStorageService.readCache.delete(legacyKey);
         }
       }
     } catch {
@@ -96,6 +156,7 @@ export class UserStorageService {
       UserStorageService.debounceTimers.delete(key);
     }
     UserStorageService.pendingValues.delete(key);
+    UserStorageService.readCache.delete(key);
   }
 
   /**
@@ -116,6 +177,7 @@ export class UserStorageService {
     }
     UserStorageService.debounceTimers.clear();
     UserStorageService.pendingValues.clear();
+    UserStorageService.readCache.clear();
   }
 
   /**
@@ -123,17 +185,19 @@ export class UserStorageService {
    * so immediate synchronous reads never observe stale data.
    */
   public static setItemDebounced(key: string, value: string, delayMs = 300): void {
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    const storage = UserStorageService.ensureCacheCoherent();
+    if (!storage) return;
     const existing = UserStorageService.debounceTimers.get(key);
     if (existing) {
       clearTimeout(existing);
     }
     UserStorageService.pendingValues.set(key, value);
+    UserStorageService.readCache.delete(key);
     const timer = setTimeout(() => {
       try {
-        window.localStorage.setItem(key, value);
+        storage.setItem(key, value);
       } catch {
-        // ignore
+        UserStorageService.readCache.delete(key);
       }
       UserStorageService.debounceTimers.delete(key);
       UserStorageService.pendingValues.delete(key);
@@ -141,60 +205,131 @@ export class UserStorageService {
     UserStorageService.debounceTimers.set(key, timer);
   }
 
-  private static readItem(key: string): string | null {
-    if (UserStorageService.pendingValues.has(key)) {
-      return UserStorageService.pendingValues.get(key) ?? null;
+  private static readCached<T>(
+    key: string,
+    parse: (raw: string | null) => T,
+    clone?: (val: T) => T
+  ): T {
+    const storage = UserStorageService.ensureCacheCoherent();
+
+    if (UserStorageService.readCache.has(key)) {
+      const cached = UserStorageService.readCache.get(key) as T;
+      return clone ? clone(cached) : cached;
     }
-    if (typeof window === 'undefined' || !window.localStorage) return null;
+
+    let raw: string | null = null;
+    if (UserStorageService.pendingValues.has(key)) {
+      raw = UserStorageService.pendingValues.get(key) ?? null;
+    } else {
+      if (!storage) {
+        return parse(null);
+      }
+      try {
+        raw = storage.getItem(key);
+      } catch {
+        return parse(null);
+      }
+    }
+
     try {
-      return window.localStorage.getItem(key);
+      const parsed = parse(raw);
+      UserStorageService.readCache.set(key, clone ? clone(parsed) : parsed);
+      return parsed;
     } catch {
-      return null;
+      return parse(null);
     }
   }
 
-  private static writeItemImmediate(key: string, value: string): void {
+  private static writeItemImmediate(
+    key: string,
+    value: string,
+    parsedCacheValue?: unknown
+  ): void {
     UserStorageService.cancelPendingWriteForKey(key);
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    const storage = UserStorageService.ensureCacheCoherent();
+    if (!storage) return;
     try {
-      window.localStorage.setItem(key, value);
+      storage.setItem(key, value);
+      if (parsedCacheValue !== undefined) {
+        UserStorageService.readCache.set(key, parsedCacheValue);
+      } else {
+        UserStorageService.readCache.delete(key);
+      }
     } catch {
-      // ignore
+      UserStorageService.readCache.delete(key);
     }
   }
 
   private static removeItemImmediate(key: string): void {
     UserStorageService.cancelPendingWriteForKey(key);
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    const storage = UserStorageService.ensureCacheCoherent();
+    UserStorageService.readCache.delete(key);
+    if (!storage) return;
     try {
-      window.localStorage.removeItem(key);
+      storage.removeItem(key);
     } catch {
       // ignore
     }
   }
 
+  private static cloneSettings(settings: UserSettingsBundle | null): UserSettingsBundle | null {
+    if (!settings) return null;
+    return {
+      ...settings,
+      ...(Array.isArray(settings.customProperNouns)
+        ? { customProperNouns: [...settings.customProperNouns] }
+        : {}),
+    };
+  }
+
+  private static cloneRecord(record: Record<string, string>): Record<string, string> {
+    return { ...record };
+  }
+
+  private static cloneArray<T>(items: T[]): T[] {
+    return [...items];
+  }
+
+  private static clonePlainObject<T>(value: T): T {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return { ...(value as Record<string, unknown>) } as T;
+    }
+    return value;
+  }
+
   // --- Settings ---
   public static getUserSettings(userId?: string | null): UserSettingsBundle | null {
-    try {
-      const raw = UserStorageService.readItem(UserStorageService.getKey('settings', userId));
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
+    return UserStorageService.readCached(
+      UserStorageService.getKey('settings', userId),
+      (raw) => (raw ? (JSON.parse(raw) as UserSettingsBundle) : null),
+      UserStorageService.cloneSettings
+    );
   }
 
   public static setUserSettings(settings: UserSettingsBundle, userId?: string | null): void {
     // Write synchronously so subsequent synchronous reads/updates (e.g. setSpeechRate) never clobber updates.
+    const serialized = JSON.stringify(settings);
+    let parsedForCache: UserSettingsBundle | null | undefined;
+    try {
+      parsedForCache = UserStorageService.cloneSettings(
+        JSON.parse(serialized) as UserSettingsBundle
+      );
+    } catch {
+      parsedForCache = undefined;
+    }
     UserStorageService.writeItemImmediate(
       UserStorageService.getKey('settings', userId),
-      JSON.stringify(settings)
+      serialized,
+      parsedForCache
     );
   }
 
   // --- Personal Gemini API Key (Vault) ---
   public static getUserPersonalApiKey(userId?: string | null): string | null {
-    const raw = UserStorageService.readItem(UserStorageService.getKey('vault_gemini', userId));
-    return raw && raw.trim().length > 0 ? raw.trim() : null;
+    return UserStorageService.readCached(
+      UserStorageService.getKey('vault_gemini', userId),
+      (raw) => (raw && raw.trim().length > 0 ? raw.trim() : null)
+    );
   }
 
   public static setUserPersonalApiKey(key: string | null, userId?: string | null): void {
@@ -202,7 +337,8 @@ export class UserStorageService {
     if (!key || key.trim().length === 0) {
       UserStorageService.removeItemImmediate(storageKey);
     } else {
-      UserStorageService.writeItemImmediate(storageKey, key.trim());
+      const trimmed = key.trim();
+      UserStorageService.writeItemImmediate(storageKey, trimmed, trimmed);
     }
   }
 
@@ -212,12 +348,11 @@ export class UserStorageService {
 
   // --- Voice Overrides ---
   public static getUserVoiceOverrides(userId?: string | null): Record<string, string> {
-    try {
-      const raw = UserStorageService.readItem(UserStorageService.getKey('voice_overrides', userId));
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
+    return UserStorageService.readCached(
+      UserStorageService.getKey('voice_overrides', userId),
+      (raw) => (raw ? (JSON.parse(raw) as Record<string, string>) : {}),
+      UserStorageService.cloneRecord
+    );
   }
 
   public static setUserVoiceOverrides(
@@ -232,12 +367,11 @@ export class UserStorageService {
 
   // --- Custom Topics ---
   public static getUserCustomTopics(userId?: string | null): any[] {
-    try {
-      const raw = UserStorageService.readItem(UserStorageService.getKey('custom_topics', userId));
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
-    }
+    return UserStorageService.readCached(
+      UserStorageService.getKey('custom_topics', userId),
+      (raw) => (raw ? (JSON.parse(raw) as any[]) : []),
+      UserStorageService.cloneArray
+    );
   }
 
   public static setUserCustomTopics(topics: any[], userId?: string | null): void {
@@ -249,26 +383,27 @@ export class UserStorageService {
 
   // --- Onboarding Completion & Draft ---
   public static getUserOnboardingCompleted(userId?: string | null): boolean {
-    return (
-      UserStorageService.readItem(UserStorageService.getKey('onboarding_completed', userId)) ===
-      'true'
+    return UserStorageService.readCached(
+      UserStorageService.getKey('onboarding_completed', userId),
+      (raw) => raw === 'true'
     );
   }
 
   public static setUserOnboardingCompleted(completed: boolean, userId?: string | null): void {
+    const boolVal = Boolean(completed);
     UserStorageService.writeItemImmediate(
       UserStorageService.getKey('onboarding_completed', userId),
-      String(completed)
+      String(boolVal),
+      boolVal
     );
   }
 
   public static getUserOnboardingDraft(userId?: string | null): any | null {
-    try {
-      const raw = UserStorageService.readItem(UserStorageService.getKey('onboarding_draft', userId));
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
+    return UserStorageService.readCached(
+      UserStorageService.getKey('onboarding_draft', userId),
+      (raw) => (raw ? JSON.parse(raw) : null),
+      UserStorageService.clonePlainObject
+    );
   }
 
   public static setUserOnboardingDraft(draft: any, userId?: string | null): void {
@@ -284,12 +419,11 @@ export class UserStorageService {
 
   // --- Profile Cache ---
   public static getUserProfile(userId?: string | null): any | null {
-    try {
-      const raw = UserStorageService.readItem(UserStorageService.getKey('profile', userId));
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
+    return UserStorageService.readCached(
+      UserStorageService.getKey('profile', userId),
+      (raw) => (raw ? JSON.parse(raw) : null),
+      UserStorageService.clonePlainObject
+    );
   }
 
   public static setUserProfile(profile: any, userId?: string | null): void {
@@ -301,14 +435,11 @@ export class UserStorageService {
 
   // --- Practice Sessions ---
   public static getUserPracticeSessions(userId?: string | null): any[] {
-    try {
-      const raw = UserStorageService.readItem(
-        UserStorageService.getKey('practice_sessions', userId)
-      );
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
-    }
+    return UserStorageService.readCached(
+      UserStorageService.getKey('practice_sessions', userId),
+      (raw) => (raw ? (JSON.parse(raw) as any[]) : []),
+      UserStorageService.cloneArray
+    );
   }
 
   public static setUserPracticeSessions(sessions: any[], userId?: string | null): void {

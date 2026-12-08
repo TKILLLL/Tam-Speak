@@ -49,9 +49,10 @@ export class AuthBoundaryGuard {
       // ignore
     }
 
-    // 2. Cancel any pending debounced localStorage writes before resetting caches/state
+    // 2. Cancel any pending debounced localStorage writes and clear storage read cache
     try {
       UserStorageService.cancelAllPendingWrites();
+      UserStorageService.clearMemoryCache?.();
     } catch {
       // ignore
     }
@@ -67,6 +68,7 @@ export class AuthBoundaryGuard {
 
     // 4. Clear repository in-memory cache maps
     try {
+      container.userRepository?.clearMemoryCache?.();
       container.sessionRepository.clearMemoryCache?.();
       container.topicRepository.clearMemoryCache?.();
       container.vocabRepository.clearMemoryCache?.();

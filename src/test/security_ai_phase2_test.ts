@@ -20,6 +20,7 @@ import { DexieLocalAudioRepository } from '../infrastructure/repositories/DexieL
 import { PracticeSession } from '../domain/entities/PracticeSession';
 import { CustomTopic } from '../domain/entities/CustomTopic';
 import { VocabularyItem } from '../domain/entities/VocabularyItem';
+import { EmailAddress } from '../domain/value-objects/EmailAddress';
 import { BandScore } from '../domain/value-objects/BandScore';
 import { EncryptedApiKey } from '../domain/value-objects/EncryptedApiKey';
 import { PromptInjectionDetectedError, RateLimitExceededError, InvalidRawDataError } from '../domain';
@@ -461,6 +462,421 @@ async function runPhase2Tests(): Promise<void> {
   await audioRepo.clearUserData('user-dexie-1');
   assert((await audioRepo.getAudio('rec-keep', 'user-dexie-1')) !== null, 'Bookmarked audio preserved on logout');
   assert((await audioRepo.getAudio('rec-drop', 'user-dexie-1')) === null, 'Non-bookmarked audio purged on logout');
+
+  // 7. Audit Regressions: SensitiveDataRedactor, TokenBucketRateLimiter daily quota, BOM CSV, Dexie TTL purge
+  console.log('Testing audit fixes (Bearer case, daily quota enforcement, BOM CSV, Dexie TTL purge)...');
+  const lowerBearer = SensitiveDataRedactor.redactString(
+    'Authorization: bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.secretSig'
+  );
+  assert(
+    lowerBearer === 'Authorization: Bearer [REDACTED_TOKEN]',
+    `Lowercase bearer token must be redacted (got "${lowerBearer}")`
+  );
+  const escapedPw = SensitiveDataRedactor.redactString('{"password": "abc\\"secret_pw_123"}');
+  assert(!escapedPw.includes('secret_pw_123'), 'JSON password with escaped quotes fully redacted');
+
+  const quotaWindowPrev = (globalThis as any).window;
+  (globalThis as any).window = { localStorage: createMockLocalStorage() };
+  try {
+    const dailyLimiter = new TokenBucketRateLimiter({
+      capacity: 50,
+      refillRatePerSecond: 1,
+      dailyTokenQuota: 100,
+    });
+    let quotaThrewOnRecord = false;
+    try {
+      dailyLimiter.recordTokenUsage('quota-user', 100);
+    } catch (e) {
+      if (e instanceof RateLimitExceededError) quotaThrewOnRecord = true;
+    }
+    assert(quotaThrewOnRecord, 'recordTokenUsage throws when daily quota reached');
+
+    let blockedNextRequest = false;
+    try {
+      dailyLimiter.checkAndConsumeRequest('quota-user');
+    } catch (e) {
+      if (e instanceof RateLimitExceededError && e.message.includes('Daily AI Quota')) {
+        blockedNextRequest = true;
+      }
+    }
+    assert(blockedNextRequest, 'checkAndConsumeRequest blocks subsequent requests after daily quota exhausted');
+  } finally {
+    if (quotaWindowPrev === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = quotaWindowPrev;
+  }
+
+  const bomCsv = '\uFEFFcategory,topic,part,questionText,targetKeywords\nielts_part1,Books,1,Do you enjoy reading novels?,fiction;reading';
+  const bomResult = await ingestionService.ingestQuestionsFromCSV(bomCsv);
+  assert(bomResult.successCount === 1 && bomResult.errorCount === 0, 'UTF-8 BOM CSV imports cleanly');
+
+  // Dexie expired TTL purge (preserving bookmarked and unexpired records)
+  await dexieDb.audioRecordings.put({
+    id: 'rec-expired-unbookmarked',
+    userId: 'user-ttl',
+    sessionId: 's-ttl',
+    audioBlob: blob,
+    mimeType: 'audio/webm',
+    durationSeconds: 2,
+    recordedAt: new Date(Date.now() - 40 * 86400_000),
+    isBookmarked: false,
+    ttlExpiresAt: new Date(Date.now() - 1000),
+  });
+  await dexieDb.audioRecordings.put({
+    id: 'rec-expired-bookmarked',
+    userId: 'user-ttl',
+    sessionId: 's-ttl',
+    audioBlob: blob,
+    mimeType: 'audio/webm',
+    durationSeconds: 2,
+    recordedAt: new Date(Date.now() - 40 * 86400_000),
+    isBookmarked: true,
+    ttlExpiresAt: new Date(Date.now() - 1000),
+  });
+  const purgedCount = await dexieDb.purgeExpiredAudioRecordings();
+  assert(purgedCount >= 1, 'Expired unbookmarked audio purged');
+  assert((await dexieDb.audioRecordings.get('rec-expired-unbookmarked')) === undefined, 'Expired unbookmarked deleted');
+  assert((await dexieDb.audioRecordings.get('rec-expired-bookmarked')) !== undefined, 'Expired bookmarked preserved');
+
+  // 8. UserStorageService Coherent In-Memory Read Cache Tests
+  console.log('Testing UserStorageService coherent in-memory read caching...');
+  const storagePrevWindow = (globalThis as any).window;
+  const listeners = new Map<string, Array<(evt: any) => void>>();
+  let getItemCalls = 0;
+  const backingStorage = createMockLocalStorage();
+  const instrumentedStorage = {
+    get length() {
+      return backingStorage.length;
+    },
+    key: (idx: number) => backingStorage.key(idx),
+    getItem: (k: string) => {
+      getItemCalls++;
+      return backingStorage.getItem(k);
+    },
+    setItem: (k: string, v: string) => backingStorage.setItem(k, v),
+    removeItem: (k: string) => backingStorage.removeItem(k),
+    clear: () => backingStorage.clear(),
+  };
+  (globalThis as any).window = {
+    localStorage: instrumentedStorage,
+    addEventListener: (type: string, fn: (evt: any) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener: (type: string, fn: (evt: any) => void) => {
+      const list = listeners.get(type) ?? [];
+      listeners.set(
+        type,
+        list.filter((item) => item !== fn)
+      );
+    },
+  };
+  try {
+    UserStorageService.clearMemoryCache();
+    UserStorageService.setUserSettings(
+      { activeVoice: 'Aoede (US)', speechRate: 1.1, customProperNouns: ['IELTS'] },
+      'cache-user'
+    );
+    UserStorageService.setUserPersonalApiKey('AIzaSyCachedKey123456789012345678901234', 'cache-user');
+
+    const callsBeforeHotReads = getItemCalls;
+    for (let i = 0; i < 10; i++) {
+      const s = UserStorageService.getUserSettings('cache-user');
+      const k = UserStorageService.getUserPersonalApiKey('cache-user');
+      assert(s?.speechRate === 1.1, 'Cached settings speechRate matches');
+      assert(k === 'AIzaSyCachedKey123456789012345678901234', 'Cached API key matches');
+    }
+    assert(getItemCalls === callsBeforeHotReads, `Hot-path reads served from RAM cache (expected ${callsBeforeHotReads} getItem calls, got ${getItemCalls})`);
+
+    // Returned objects are cloned so caller mutations cannot corrupt cache
+    const leaked = UserStorageService.getUserSettings('cache-user');
+    leaked!.speechRate = 9.9;
+    leaked!.customProperNouns!.push('MUTATED');
+    const cleanRead = UserStorageService.getUserSettings('cache-user');
+    assert(cleanRead?.speechRate === 1.1 && cleanRead.customProperNouns?.length === 1, 'Mutating returned settings does not corrupt cache');
+
+    // Coherent invalidation on clear* and storage events
+    UserStorageService.clearUserPersonalApiKey('cache-user');
+    assert(UserStorageService.getUserPersonalApiKey('cache-user') === null, 'clearUserPersonalApiKey updates cache immediately');
+
+    const settingsKey = UserStorageService.getKey('settings', 'cache-user');
+    backingStorage.setItem(settingsKey, JSON.stringify({ activeVoice: 'Kore (US)', speechRate: 0.9 }));
+    for (const fn of listeners.get('storage') ?? []) {
+      fn({ key: settingsKey });
+    }
+    const crossTabSettings = UserStorageService.getUserSettings('cache-user');
+    assert(crossTabSettings?.activeVoice === 'Kore (US)' && crossTabSettings.speechRate === 0.9, 'window storage event invalidates targeted cache key');
+
+    backingStorage.setItem(settingsKey, JSON.stringify({ activeVoice: 'Puck (UK)', speechRate: 1.4 }));
+    for (const fn of listeners.get('storage') ?? []) {
+      fn({ key: null });
+    }
+    assert(UserStorageService.getUserSettings('cache-user')?.activeVoice === 'Puck (UK)', 'window storage clear event (key=null) invalidates entire cache');
+  } finally {
+    if (storagePrevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = storagePrevWindow;
+  }
+
+  // 9. Supabase Repository In-Flight Dedup, Short-TTL Cache, Invalidation & Local-Date Tests
+  console.log('Testing Supabase repositories (local-date findDueForReview, in-flight dedup, TTL cache & invalidation)...');
+  const prevSupaUrl = process.env.VITE_SUPABASE_URL;
+  const prevSupaKey = process.env.VITE_SUPABASE_ANON_KEY;
+  const prevWindowRepo = (globalThis as any).window;
+  (globalThis as any).window = { localStorage: createMockLocalStorage() };
+  process.env.VITE_SUPABASE_URL = 'https://unit-test-project.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.unit-test-anon-key-2026';
+
+  try {
+    const uid = '550e8400-e29b-41d4-a716-446655440010';
+    const otherUid = '550e8400-e29b-41d4-a716-446655440099';
+    const sessionId = '550e8400-e29b-41d4-a716-446655440011';
+    const topicId = '550e8400-e29b-41d4-a716-446655440012';
+    const vocabId = '550e8400-e29b-41d4-a716-446655440013';
+
+    const now = new Date();
+    const expectedLocalToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const nowIso = now.toISOString();
+
+    const queryCounts = {
+      practice_sessions: 0,
+      custom_topics: 0,
+      vocabulary_bank: 0,
+      profiles: 0,
+    };
+    let capturedVocabDueDateFilter: string | null = null;
+
+    const createMockQuery = (table: keyof typeof queryCounts) => {
+      const state: { isSingle: boolean; isSelect: boolean } = { isSingle: false, isSelect: false };
+      const execute = async () => {
+        if (state.isSelect) {
+          queryCounts[table]++;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        if (table === 'practice_sessions') {
+          const row = {
+            id: sessionId,
+            user_id: uid,
+            topic_id: null,
+            mode: 'ielts_part1',
+            duration_seconds: 120,
+            overall_score: 7.5,
+            pronunciation_score: 7.5,
+            fluency_score: 7.5,
+            lexical_score: 7.5,
+            grammar_score: 7.5,
+            words_per_minute: 130,
+            hesitation_count: 1,
+            transcript_dialogue: [],
+            detailed_feedback: { summary: 'ok', strengths: [], weaknesses: [], suggestedPhrases: [], grammarCorrections: [], vocabularyEnhancements: [] },
+            ai_provider_used: 'gemini',
+            created_at: nowIso,
+          };
+          return { data: state.isSingle ? row : [row], error: null };
+        }
+        if (table === 'custom_topics') {
+          const row = {
+            id: topicId,
+            user_id: uid,
+            title: 'AI Ethics',
+            description: 'Debate AI ethics.',
+            context_prompt: 'Discuss ethics.',
+            ai_role: 'Examiner',
+            user_role: 'Candidate',
+            target_keywords: ['ethics'],
+            target_level: 'c1',
+            is_public: true,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          return { data: state.isSingle ? row : [row], error: null };
+        }
+        if (table === 'vocabulary_bank') {
+          const row = {
+            id: vocabId,
+            user_id: uid,
+            word: 'pragmatic',
+            ipa: null,
+            definition_en: 'Dealing with things sensibly and realistically.',
+            definition_vi: null,
+            example_sentence: null,
+            collocations: [],
+            synonyms: [],
+            mastery_level: 1,
+            next_review_date: expectedLocalToday,
+            last_reviewed_at: null,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          return { data: state.isSingle ? row : [row], error: null };
+        }
+        const row = {
+          id: uid,
+          email: 'learner@tamspeak.app',
+          display_name: 'Tam',
+          avatar_url: null,
+          target_band: 8.0,
+          current_level: 'b2',
+          streak_days: 3,
+          last_practice_date: expectedLocalToday,
+          total_practice_minutes: 45,
+          role: 'user',
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        return { data: row, error: null };
+      };
+
+      const builder: any = {
+        select: () => {
+          state.isSelect = true;
+          return builder;
+        },
+        eq: () => builder,
+        not: () => builder,
+        lte: (col: string, val: string) => {
+          if (table === 'vocabulary_bank' && col === 'next_review_date') {
+            capturedVocabDueDateFilter = val;
+          }
+          return builder;
+        },
+        order: () => builder,
+        limit: () => builder,
+        returns: () => execute(),
+        maybeSingle: () => {
+          state.isSingle = true;
+          return execute();
+        },
+        upsert: async () => ({ error: null }),
+        update: () => builder,
+        delete: () => builder,
+        then: (resolve: (val: any) => any, reject?: (err: any) => any) =>
+          execute().then(resolve, reject),
+      };
+      return builder;
+    };
+
+    const mockSupabase = {
+      from: (table: keyof typeof queryCounts) => createMockQuery(table),
+    } as any;
+
+    // 9a. SupabaseVocabRepository local-date findDueForReview + dedup + invalidation
+    const vocabRepoOnline = new SupabaseVocabRepository(mockSupabase);
+    const origToISOString = Date.prototype.toISOString;
+    Date.prototype.toISOString = () => '1999-12-31T23:59:59.000Z';
+    try {
+      const [dueA, dueB] = await Promise.all([
+        vocabRepoOnline.findDueForReview(uid, 20),
+        vocabRepoOnline.findDueForReview(uid, 20),
+      ]);
+      assert(dueA.length === 1 && dueB.length === 1, 'Concurrent findDueForReview returns due items');
+      assert(
+        capturedVocabDueDateFilter === expectedLocalToday,
+        `findDueForReview must filter by local YYYY-MM-DD (${expectedLocalToday}), got ${capturedVocabDueDateFilter}`
+      );
+      assert(queryCounts.vocabulary_bank === 1, `Concurrent findDueForReview coalesced to 1 query (got ${queryCounts.vocabulary_bank})`);
+    } finally {
+      Date.prototype.toISOString = origToISOString;
+    }
+
+    // Short-TTL cache hit
+    await vocabRepoOnline.findDueForReview(uid, 20);
+    assert(queryCounts.vocabulary_bank === 1, 'findDueForReview served from short-TTL cache');
+
+    // Invalidation on save / clearMemoryCache
+    const newVocab = VocabularyItem.create({
+      id: '550e8400-e29b-41d4-a716-446655440014',
+      userId: uid,
+      word: 'lucid',
+      definitionEn: 'Expressed clearly; easy to understand.',
+    });
+    await vocabRepoOnline.save(newVocab);
+    await vocabRepoOnline.findAllByUserId(uid);
+    assert(queryCounts.vocabulary_bank === 2, 'findAllByUserId queries after save invalidation');
+    await vocabRepoOnline.findAllByUserId(uid);
+    assert(queryCounts.vocabulary_bank === 2, 'findAllByUserId cached on second read');
+    vocabRepoOnline.clearMemoryCache();
+    await vocabRepoOnline.findAllByUserId(uid);
+    assert(queryCounts.vocabulary_bank === 3, 'clearMemoryCache invalidates vocab read cache');
+
+    // 9b. SupabaseSessionRepository dedup, TTL cache, TTL expiry, ownership delete guard
+    const sessionRepoOnline = new SupabaseSessionRepository(mockSupabase);
+    await Promise.all([
+      sessionRepoOnline.findRecentByUserId(uid, 30),
+      sessionRepoOnline.findRecentByUserId(uid, 30),
+    ]);
+    assert(queryCounts.practice_sessions === 1, 'Concurrent findRecentByUserId coalesced to 1 query');
+    await sessionRepoOnline.findRecentByUserId(uid, 30);
+    assert(queryCounts.practice_sessions === 1, 'findRecentByUserId served from short-TTL cache');
+
+    await Promise.all([
+      sessionRepoOnline.getAggregatedStats(uid),
+      sessionRepoOnline.getAggregatedStats(uid),
+    ]);
+    assert(queryCounts.practice_sessions === 2, 'Concurrent getAggregatedStats coalesced to 1 query');
+    await sessionRepoOnline.getAggregatedStats(uid);
+    assert(queryCounts.practice_sessions === 2, 'getAggregatedStats served from short-TTL cache');
+
+    // Wrong-owner delete must not evict owner's cached session
+    await sessionRepoOnline.delete(sessionId, otherUid);
+    assert((await sessionRepoOnline.findById(sessionId, uid)) !== null, 'Unauthorized delete did not evict owner session');
+
+    // Advance Date.now past 5s TTL to verify expiration
+    const origDateNow = Date.now;
+    const baseNow = origDateNow();
+    Date.now = () => baseNow + 6_000;
+    try {
+      await sessionRepoOnline.getAggregatedStats(uid);
+      assert(queryCounts.practice_sessions === 3, 'Expired short-TTL cache refreshes from Supabase');
+    } finally {
+      Date.now = origDateNow;
+    }
+
+    // 9c. SupabaseTopicRepository dedup + cache + invalidation
+    const topicRepoOnline = new SupabaseTopicRepository(mockSupabase);
+    await Promise.all([
+      topicRepoOnline.findByUserId(uid),
+      topicRepoOnline.findByUserId(uid),
+    ]);
+    assert(queryCounts.custom_topics === 1, 'Concurrent findByUserId coalesced to 1 query');
+    await Promise.all([
+      topicRepoOnline.findPublicTopics('c1'),
+      topicRepoOnline.findPublicTopics('c1'),
+    ]);
+    assert(queryCounts.custom_topics === 2, 'Concurrent findPublicTopics coalesced to 1 query');
+    await topicRepoOnline.findPublicTopics('c1');
+    assert(queryCounts.custom_topics === 2, 'findPublicTopics served from short-TTL cache');
+    await topicRepoOnline.delete(topicId, uid);
+    await topicRepoOnline.findPublicTopics('c1');
+    assert(queryCounts.custom_topics === 3, 'delete invalidates topic read cache');
+
+    // 9d. SupabaseUserRepository dedup + cache + invalidation
+    const userRepoOnline = new SupabaseUserRepository(mockSupabase);
+    const [u1, u2] = await Promise.all([
+      userRepoOnline.findById(uid),
+      userRepoOnline.findById(uid),
+    ]);
+    assert(u1 !== null && u2 !== null && queryCounts.profiles === 1, 'Concurrent SupabaseUserRepository.findById coalesced to 1 query');
+    await userRepoOnline.findById(uid);
+    assert(queryCounts.profiles === 1, 'SupabaseUserRepository.findById served from short-TTL cache');
+    const emailObj = EmailAddress.create('learner@tamspeak.app');
+    await Promise.all([
+      userRepoOnline.findByEmail(emailObj),
+      userRepoOnline.findByEmail(emailObj),
+    ]);
+    assert(queryCounts.profiles === 2, 'Concurrent SupabaseUserRepository.findByEmail coalesced to 1 query');
+    if (u1) {
+      await userRepoOnline.update(u1);
+    }
+    await userRepoOnline.findById(uid);
+    assert(queryCounts.profiles === 3, 'SupabaseUserRepository.update invalidates read cache');
+  } finally {
+    if (prevSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevSupaUrl;
+    if (prevSupaKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevSupaKey;
+    if (prevWindowRepo === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindowRepo;
+  }
 
   console.log('[SUCCESS] ALL PHASE 2 APPSEC & INFRASTRUCTURE TESTS PASSED WITH 100% SUCCESS!');
 }

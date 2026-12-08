@@ -31,15 +31,23 @@ export interface IngestionResult {
 export class RawDataIngestionService {
   private static readonly LEXICON_CHUNK_SIZE = 1000;
 
+  private normalizeTextInput(content: string, emptyMessage: string): string {
+    if (typeof content !== 'string') {
+      throw new InvalidRawDataError(emptyMessage);
+    }
+    return content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  }
+
   /**
    * Ingests Question Bank data from JSON string.
    */
   public async ingestQuestionsFromJSON(jsonString: string): Promise<IngestionResult> {
-    RawDataValidator.validateFileSize(new Blob([jsonString]).size);
+    const normalizedJson = this.normalizeTextInput(jsonString, 'Expected JSON string input.');
+    RawDataValidator.validateFileSize(new Blob([normalizedJson]).size);
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(jsonString);
+      parsed = JSON.parse(normalizedJson);
     } catch {
       throw new InvalidRawDataError('Failed to parse input as valid JSON.');
     }
@@ -79,9 +87,10 @@ export class RawDataIngestionService {
    * Validates per-row so invalid rows are reported in `errors` without discarding valid rows.
    */
   public async ingestQuestionsFromCSV(csvContent: string): Promise<IngestionResult> {
-    RawDataValidator.validateFileSize(new Blob([csvContent]).size);
+    const normalizedCsv = this.normalizeTextInput(csvContent, 'Expected CSV string input.');
+    RawDataValidator.validateFileSize(new Blob([normalizedCsv]).size);
 
-    const rows = this.parseCSVRows(csvContent);
+    const rows = this.parseCSVRows(normalizedCsv);
     if (rows.length < 2) {
       throw new InvalidRawDataError('CSV must contain a header row and at least one data row.');
     }
@@ -163,9 +172,13 @@ export class RawDataIngestionService {
     markdownContent: string,
     defaultCategory: 'ielts_part1' | 'ielts_part2' | 'ielts_part3' | 'conversation' = 'ielts_part1'
   ): Promise<IngestionResult> {
-    RawDataValidator.validateFileSize(new Blob([markdownContent]).size);
+    const normalizedMd = this.normalizeTextInput(
+      markdownContent,
+      'Expected Markdown string input.'
+    );
+    RawDataValidator.validateFileSize(new Blob([normalizedMd]).size);
 
-    const lines = markdownContent.split('\n');
+    const lines = normalizedMd.split('\n');
     let currentTopic = 'General Speaking';
     const batch: RawQuestionInput[] = [];
     const defaultPart =
@@ -182,7 +195,10 @@ export class RawDataIngestionService {
       if (!line) continue;
 
       if (line.startsWith('#')) {
-        currentTopic = RawDataValidator.sanitizeString(line.replace(/^#+\s*/, '').trim());
+        const heading = RawDataValidator.sanitizeString(line.replace(/^#+\s*/, '').trim());
+        if (heading.length >= 2) {
+          currentTopic = heading;
+        }
       } else if (line.startsWith('-') || line.startsWith('*') || /^\d+\./.test(line)) {
         let questionText = line.replace(/^(?:[-*]|\d+\.)\s*/, '').trim();
         const keywords: string[] = [];
@@ -275,11 +291,12 @@ export class RawDataIngestionService {
    * collocations, and synonyms in `customVocabulary` while also indexing IPA entries.
    */
   public async ingestVocabularyFromJSON(jsonString: string): Promise<IngestionResult> {
-    RawDataValidator.validateFileSize(new Blob([jsonString]).size);
+    const normalizedJson = this.normalizeTextInput(jsonString, 'Expected JSON string input.');
+    RawDataValidator.validateFileSize(new Blob([normalizedJson]).size);
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(jsonString);
+      parsed = JSON.parse(normalizedJson);
     } catch {
       throw new InvalidRawDataError('Failed to parse input as valid JSON.');
     }
