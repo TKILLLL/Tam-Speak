@@ -1,6 +1,6 @@
 import { IVocabRepository } from '../../domain/interfaces/IVocabRepository';
 import { VocabularyItemDTO } from '../dtos';
-import { EntityNotFoundError } from '../../domain/errors/DomainErrors';
+import { EntityNotFoundError, InvalidRawDataError } from '../../domain/errors/DomainErrors';
 
 /**
  * SpacedRepetitionReviewUseCase
@@ -10,7 +10,11 @@ export class SpacedRepetitionReviewUseCase {
   constructor(private readonly vocabRepository: IVocabRepository) {}
 
   public async getDueWords(userId: string, limit = 20): Promise<VocabularyItemDTO[]> {
-    const items = await this.vocabRepository.findDueForReview(userId, limit);
+    if (!userId || userId.trim().length === 0) {
+      throw new InvalidRawDataError('User ID is required.');
+    }
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 20;
+    const items = await this.vocabRepository.findDueForReview(userId, safeLimit);
     return items.map((item) => ({
       id: item.id,
       userId: item.userId,

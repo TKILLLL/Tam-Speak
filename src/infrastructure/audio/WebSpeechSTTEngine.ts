@@ -61,12 +61,15 @@ export class WebSpeechSTTEngine {
   private activeCustomWords: string[] = [];
   private onTranscriptUpdateCallback?: (finalText: string, interimText: string) => void;
   private onErrorCallback?: (error: string) => void;
+  private consecutiveEmptyRestarts = 0;
 
+  private static readonly MAX_CONSECUTIVE_EMPTY_RESTARTS = 10;
   private static readonly FATAL_ERRORS = new Set([
     'not-allowed',
     'service-not-allowed',
     'audio-capture',
     'aborted',
+    'language-not-supported',
   ]);
 
   constructor() {
@@ -80,7 +83,9 @@ export class WebSpeechSTTEngine {
   }
 
   public setCustomVocabulary(words: string[]): void {
-    this.activeCustomWords = words.filter((w) => typeof w === 'string' && w.trim().length > 0);
+    this.activeCustomWords = Array.isArray(words)
+      ? words.filter((w) => typeof w === 'string' && w.trim().length > 0)
+      : [];
   }
 
   private initRecognition(): void {
@@ -101,6 +106,7 @@ export class WebSpeechSTTEngine {
 
     this.recognition.onresult = (event: SpeechRecognitionEvent) => {
       if (!this.isListening) return;
+      this.consecutiveEmptyRestarts = 0;
 
       let accumulatedFinal = '';
       let interim = '';
@@ -142,6 +148,11 @@ export class WebSpeechSTTEngine {
     this.recognition.onend = () => {
       // Auto-restart if user has not explicitly stopped listening
       if (this.isListening && this.recognition) {
+        if (this.consecutiveEmptyRestarts >= WebSpeechSTTEngine.MAX_CONSECUTIVE_EMPTY_RESTARTS) {
+          this.isListening = false;
+          return;
+        }
+        this.consecutiveEmptyRestarts += 1;
         this.committedTranscript = [this.finalTranscript, this.interimTranscript]
           .filter(Boolean)
           .join(' ')
@@ -158,6 +169,9 @@ export class WebSpeechSTTEngine {
   }
 
   public isSupported(): boolean {
+    if (!this.recognition) {
+      this.initRecognition();
+    }
     return this.recognition !== null;
   }
 
@@ -167,14 +181,26 @@ export class WebSpeechSTTEngine {
     customWords?: string[];
   }): void {
     if (!this.recognition) {
+      this.initRecognition();
+    }
+    if (!this.recognition) {
       callbacks.onError?.('Speech recognition is not supported in this browser.');
       return;
+    }
+
+    if (this.isListening) {
+      try {
+        this.recognition.abort();
+      } catch {
+        // Safe ignore
+      }
     }
 
     if (callbacks.customWords) {
       this.setCustomVocabulary(callbacks.customWords);
     }
 
+    this.consecutiveEmptyRestarts = 0;
     this.committedTranscript = '';
     this.finalTranscript = '';
     this.interimTranscript = '';

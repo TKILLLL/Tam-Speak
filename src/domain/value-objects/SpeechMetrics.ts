@@ -104,7 +104,7 @@ export class SpeechMetrics {
    * Returns total cumulative silence duration in seconds for pauses >= 0.8s.
    */
   public getTotalSilenceSeconds(): number {
-    return this.silenceDurations.reduce((sum, d) => sum + d, 0);
+    return Math.round(this.silenceDurations.reduce((sum, d) => sum + d, 0) * 100) / 100;
   }
 
   /**

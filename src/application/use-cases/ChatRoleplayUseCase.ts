@@ -1,6 +1,6 @@
 import { ISessionRepository } from '../../domain/interfaces/ISessionRepository';
 import { IAIGateway, RoleplayReplyResult } from '../../domain/interfaces/IAIGateway';
-import { DialogueTurn } from '../../domain/entities/PracticeSession';
+import { DialogueTurn, InvalidSessionStateError } from '../../domain/entities/PracticeSession';
 import { TokenBucketRateLimiter } from '../../infrastructure/security/TokenBucketRateLimiter';
 import { EntityNotFoundError, UnauthorizedAccessError } from '../../domain/errors/DomainErrors';
 
@@ -38,16 +38,25 @@ export class ChatRoleplayUseCase {
   }
 
   public async execute(request: ChatRoleplayRequest): Promise<RoleplayReplyResult> {
+    if (!request.userMessage || request.userMessage.trim().length === 0) {
+      throw new InvalidSessionStateError('Dialogue text cannot be empty.');
+    }
+
     // 1. Rate Limiting Check
     this.rateLimiter.checkAndConsumeRequest(request.userId);
 
-    // 2. Fetch Active Session & verify ownership
+    // 2. Fetch Active Session & verify ownership and writable status before calling AI
     const session = await this.sessionRepository.findById(request.sessionId);
     if (!session) {
       throw new EntityNotFoundError('PracticeSession', request.sessionId);
     }
     if (session.userId !== request.userId) {
       throw new UnauthorizedAccessError(`PracticeSession:${request.sessionId}`);
+    }
+    if (session.status !== 'created' && session.status !== 'recording') {
+      throw new InvalidSessionStateError(
+        `Cannot append dialogue turn when session is in "${session.status}" status.`
+      );
     }
 
     const userTurn: DialogueTurn = {

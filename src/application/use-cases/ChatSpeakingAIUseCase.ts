@@ -1,4 +1,5 @@
 import { IAIGateway, SpeakingAIChatResult } from '../../domain/interfaces/IAIGateway';
+import { InvalidRawDataError } from '../../domain/errors/DomainErrors';
 import { TokenBucketRateLimiter } from '../../infrastructure/security/TokenBucketRateLimiter';
 
 export interface ChatSpeakingAIRequest {
@@ -23,6 +24,12 @@ export class ChatSpeakingAIUseCase {
   ) {}
 
   public async execute(request: ChatSpeakingAIRequest): Promise<SpeakingAIChatResult> {
+    const hasTranscript = typeof request.rawSttInput === 'string' && request.rawSttInput.trim().length > 0;
+    const hasAudio = Boolean(request.audioBlob && request.audioBlob.size > 0);
+    if (!hasTranscript && !hasAudio) {
+      throw new InvalidRawDataError('Either speech transcript or non-empty audio recording is required.');
+    }
+
     this.rateLimiter.checkAndConsumeRequest(request.userId);
 
     return this.aiGateway.chatSpeakingAI({

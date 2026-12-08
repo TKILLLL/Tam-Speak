@@ -28,17 +28,47 @@ export interface UseAudioAnalyzerReturn extends AudioAnalyzerState {
   };
 }
 
+const ZERO_FREQUENCY_BINS: number[] = new Array(32).fill(0);
+export const AUDIO_STATE_THROTTLE_MS = 66; // ~15fps ceiling for React state updates
+export const AUDIO_LEVEL_DELTA_THRESHOLD = 0.02;
+export const FREQ_BIN_DELTA_THRESHOLD = 4;
+
+export function shouldEmitAudioLevelUpdate(
+  prevLevel: number,
+  nextLevel: number,
+  deltaThreshold = AUDIO_LEVEL_DELTA_THRESHOLD
+): boolean {
+  if (nextLevel === 0 && prevLevel !== 0) return true;
+  if (prevLevel === 0 && nextLevel > 0) return true;
+  return Math.abs(nextLevel - prevLevel) >= deltaThreshold;
+}
+
+export function haveFrequencyBinsChanged(
+  prevBins: readonly number[] | null,
+  nextBins: readonly number[],
+  deltaThreshold = FREQ_BIN_DELTA_THRESHOLD
+): boolean {
+  if (!prevBins || prevBins.length !== nextBins.length) return true;
+  for (let i = 0; i < nextBins.length; i++) {
+    if (Math.abs((nextBins[i] ?? 0) - (prevBins[i] ?? 0)) >= deltaThreshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * useAudioAnalyzer
  * React Hook wrapping Web Audio API AnalyserNode.
- * 1. Computes real-time RMS audio level and 32-bin frequency data for the Glowing AI Orb.
- * 2. Zero-Token Client-Side Hesitation Detector: identifies pauses > 0.8s with exact timestamps.
- * 3. Client-side WPM calculator based on active phonation time.
+ * 1. Broadcasts 60fps audio level via SharedAudioContext.publishLevel without React re-renders.
+ * 2. Throttles React state updates (~15fps + meaningful delta) to avoid 60fps parent re-render storms.
+ * 3. Zero-Token Client-Side Hesitation Detector: identifies pauses > 0.8s with exact timestamps.
+ * 4. Client-side WPM calculator based on active phonation time.
  */
 export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
   const [isListening, setIsListening] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
-  const [frequencyData, setFrequencyData] = useState<number[]>(new Array(32).fill(0));
+  const [frequencyData, setFrequencyData] = useState<number[]>(ZERO_FREQUENCY_BINS);
   const [hesitations, setHesitations] = useState<HesitationMarker[]>([]);
   const [totalSilenceSeconds, setTotalSilenceSeconds] = useState(0);
   const [durationSeconds, setDurationSeconds] = useState(0);
@@ -48,7 +78,13 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const timeDataRef = useRef<Float32Array<ArrayBuffer> | null>(null);
+  const freqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const lastStateEmitTimeRef = useRef<number>(0);
+  const lastEmittedAudioLevelRef = useRef<number>(0);
+  const lastEmittedBinsRef = useRef<number[] | null>(null);
+  const lastEmittedDurationRef = useRef<number>(0);
+  const analysisGenerationRef = useRef<number>(0);
 
   const recordingStartTimeRef = useRef(0);
   const silenceStartTimeRef = useRef<number | null>(null);
@@ -62,7 +98,9 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
   const MIN_HESITATION_SECONDS = 0.8;
 
   const stopStreamsAndNodes = useCallback(() => {
-    if (animFrameRef.current) {
+    analysisGenerationRef.current += 1;
+
+    if (animFrameRef.current !== null) {
       cancelAnimationFrame(animFrameRef.current);
       animFrameRef.current = null;
     }
@@ -76,6 +114,15 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
       sourceRef.current = null;
     }
 
+    if (analyserRef.current) {
+      try {
+        analyserRef.current.disconnect();
+      } catch {
+        // Safe ignore
+      }
+      analyserRef.current = null;
+    }
+
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => {
         try {
@@ -87,16 +134,25 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
       streamRef.current = null;
     }
 
-    analyserRef.current = null;
+    timeDataRef.current = null;
+    freqDataRef.current = null;
     silenceStartTimeRef.current = null;
-    SharedAudioContext.broadcastLevel(0);
+    lastStateEmitTimeRef.current = 0;
+    lastEmittedAudioLevelRef.current = 0;
+    lastEmittedBinsRef.current = null;
+    lastEmittedDurationRef.current = 0;
+    SharedAudioContext.publishLevel(0);
   }, []);
 
   const analyzeAudio = useCallback(() => {
-    if (!analyserRef.current) return;
-
     const analyser = analyserRef.current;
-    const timeData = new Float32Array(analyser.fftSize);
+    if (!analyser || !isMountedRef.current) return;
+
+    let timeData = timeDataRef.current;
+    if (!timeData || timeData.length !== analyser.fftSize) {
+      timeData = new Float32Array(analyser.fftSize);
+      timeDataRef.current = timeData;
+    }
     analyser.getFloatTimeDomainData(timeData);
 
     // Compute RMS amplitude
@@ -110,29 +166,47 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
     peakLevelRef.current = Math.max(peakLevelRef.current, normalizedLevel);
 
     // 60FPS Direct GPU Broadcast: Update visualizers without triggering React virtual DOM tree re-render
-    SharedAudioContext.broadcastLevel(normalizedLevel);
+    SharedAudioContext.publishLevel(normalizedLevel);
 
     const now = Date.now();
-    // Throttle React state updates to ~150ms to prevent forcing the parent views to re-render 60fps
-    if (now - lastStateEmitTimeRef.current > 150) {
+    // Throttle React state updates (~15fps) and gate on meaningful deltas to avoid unnecessary parent re-renders
+    if (now - lastStateEmitTimeRef.current >= AUDIO_STATE_THROTTLE_MS) {
       lastStateEmitTimeRef.current = now;
-      setAudioLevel(normalizedLevel);
 
-      // Compute 32-bin frequency spectrum
-      const freqData = new Uint8Array(analyser.frequencyBinCount);
+      if (shouldEmitAudioLevelUpdate(lastEmittedAudioLevelRef.current, normalizedLevel)) {
+        lastEmittedAudioLevelRef.current = normalizedLevel;
+        setAudioLevel(normalizedLevel);
+      }
+
+      // Compute 32-bin frequency spectrum using pre-allocated buffer
+      let freqData = freqDataRef.current;
+      if (!freqData || freqData.length !== analyser.frequencyBinCount) {
+        freqData = new Uint8Array(analyser.frequencyBinCount);
+        freqDataRef.current = freqData;
+      }
       analyser.getByteFrequencyData(freqData);
 
-      const binSize = Math.floor(freqData.length / 32);
-      const bins: number[] = [];
+      const binSize = Math.max(1, Math.floor(freqData.length / 32));
+      const bins: number[] = new Array(32);
       for (let i = 0; i < 32; i++) {
         let sum = 0;
+        const base = i * binSize;
         for (let j = 0; j < binSize; j++) {
-          sum += freqData[i * binSize + j] ?? 0;
+          sum += freqData[base + j] ?? 0;
         }
-        bins.push(Math.round(sum / binSize));
+        bins[i] = Math.round(sum / binSize);
       }
-      setFrequencyData(bins);
-      setDurationSeconds((now - recordingStartTimeRef.current) / 1000);
+
+      if (haveFrequencyBinsChanged(lastEmittedBinsRef.current, bins)) {
+        lastEmittedBinsRef.current = bins;
+        setFrequencyData(bins);
+      }
+
+      const elapsedBucket = Math.floor(((now - recordingStartTimeRef.current) / 1000) * 2) / 2;
+      if (elapsedBucket !== lastEmittedDurationRef.current) {
+        lastEmittedDurationRef.current = elapsedBucket;
+        setDurationSeconds(elapsedBucket);
+      }
     }
 
     // Silence & Hesitation Tracking
@@ -155,8 +229,7 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
 
           detectedHesitationsRef.current.push(marker);
           setHesitations([...detectedHesitationsRef.current]);
-
-          setTotalSilenceSeconds((prev) => prev + marker.durationSeconds);
+          setTotalSilenceSeconds((prev) => Math.round((prev + marker.durationSeconds) * 100) / 100);
         }
         silenceStartTimeRef.current = null;
       }
@@ -168,6 +241,7 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
   const startAnalyzing = useCallback(async (): Promise<MediaStream> => {
     // Clean up any existing analyzer session before starting a new one
     stopStreamsAndNodes();
+    const generation = analysisGenerationRef.current;
 
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -179,7 +253,7 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
       },
     });
 
-    if (!isMountedRef.current) {
+    if (!isMountedRef.current || generation !== analysisGenerationRef.current) {
       stream.getTracks().forEach((track) => {
         try {
           track.stop();
@@ -187,7 +261,7 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
           // Safe ignore
         }
       });
-      throw new Error('Audio analyzer unmounted before microphone stream was initialized.');
+      throw new Error('Audio analyzer stopped or unmounted before microphone stream was initialized.');
     }
 
     try {
@@ -209,6 +283,8 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
       const source = audioContext.createMediaStreamSource(stream);
       source.connect(analyser);
 
+      timeDataRef.current = new Float32Array(analyser.fftSize);
+      freqDataRef.current = new Uint8Array(analyser.frequencyBinCount);
       sourceRef.current = source;
       analyserRef.current = analyser;
       streamRef.current = stream;
@@ -226,12 +302,18 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
 
     detectedHesitationsRef.current = [];
     peakLevelRef.current = 0;
+    setAudioLevel(0);
+    setFrequencyData(ZERO_FREQUENCY_BINS);
+    setDurationSeconds(0);
     setHesitations([]);
     setTotalSilenceSeconds(0);
     setCurrentWpm(0);
 
     recordingStartTimeRef.current = Date.now();
     lastStateEmitTimeRef.current = 0;
+    lastEmittedAudioLevelRef.current = 0;
+    lastEmittedBinsRef.current = null;
+    lastEmittedDurationRef.current = 0;
     silenceStartTimeRef.current = null;
     setIsListening(true);
 
@@ -248,7 +330,7 @@ export function useAudioAnalyzer(): UseAudioAnalyzerReturn {
     if (isMountedRef.current) {
       setIsListening(false);
       setAudioLevel(0);
-      setFrequencyData(new Array(32).fill(0));
+      setFrequencyData(ZERO_FREQUENCY_BINS);
     }
 
     const totalDuration = startTime > 0 ? (Date.now() - startTime) / 1000 : 0;

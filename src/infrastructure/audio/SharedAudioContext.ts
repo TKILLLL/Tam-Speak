@@ -22,7 +22,11 @@ export class SharedAudioContext {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
       if (AudioCtx) {
-        SharedAudioContext.instance = new AudioCtx();
+        try {
+          SharedAudioContext.instance = new AudioCtx();
+        } catch {
+          return null;
+        }
       }
     }
 
@@ -39,14 +43,22 @@ export class SharedAudioContext {
    * without triggering React state updates or virtual DOM re-renders.
    */
   public static broadcastLevel(level: number): void {
-    SharedAudioContext.currentAudioLevel = level;
+    const safeLevel = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+    SharedAudioContext.currentAudioLevel = safeLevel;
     SharedAudioContext.activeListeners.forEach((listener) => {
       try {
-        listener(level);
+        listener(safeLevel);
       } catch {
         // Safe ignore
       }
     });
+  }
+
+  /**
+   * Alias for broadcastLevel used by 60fps direct DOM subscribers.
+   */
+  public static publishLevel(level: number): void {
+    SharedAudioContext.broadcastLevel(level);
   }
 
   public static getCurrentLevel(): number {
@@ -59,19 +71,24 @@ export class SharedAudioContext {
     if (context && (state === 'suspended' || state === 'interrupted')) {
       await context.resume().catch(() => undefined);
     }
-    if (
-      typeof window !== 'undefined' &&
-      window.speechSynthesis &&
-      typeof SpeechSynthesisUtterance !== 'undefined' &&
-      !window.speechSynthesis.speaking &&
-      !window.speechSynthesis.pending
-    ) {
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
       try {
-        const utterance = new SpeechSynthesisUtterance('');
-        utterance.volume = 0;
-        window.speechSynthesis.speak(utterance);
+        window.speechSynthesis.getVoices?.();
       } catch {
-        // Safe ignore in restricted/headless environments
+        // Safe ignore
+      }
+      if (
+        typeof SpeechSynthesisUtterance !== 'undefined' &&
+        !window.speechSynthesis.speaking &&
+        !window.speechSynthesis.pending
+      ) {
+        try {
+          const utterance = new SpeechSynthesisUtterance('');
+          utterance.volume = 0;
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          // Safe ignore in restricted/headless environments
+        }
       }
     }
   }

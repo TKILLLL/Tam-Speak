@@ -312,4 +312,56 @@ try {
 }
 assert(badDurationCaught, 'User.recordPracticeSession rejected NaN duration');
 
+// Additional Domain Audit Regression Tests
+let badUserDisplayNameCaught = false;
+try {
+  User.create({
+    id: 'u-bad-name',
+    email: EmailAddress.create('badname@tamspeak.ai'),
+    displayName: undefined as unknown as string,
+  });
+} catch (e) {
+  if (e instanceof Error && e.name === 'InvalidUserError') badUserDisplayNameCaught = true;
+}
+assert(badUserDisplayNameCaught, 'User.create threw InvalidUserError on non-string displayName');
+
+const blankVocabMeta = VocabularyItem.create({
+  id: 'v-blank-meta',
+  userId: 'u-1',
+  word: 'lucid',
+  definitionEn: 'Expressed clearly; easy to understand.',
+  definitionVi: '   ',
+  exampleSentence: '',
+});
+assert(
+  blankVocabMeta.definitionVi === null && blankVocabMeta.exampleSentence === null,
+  'VocabularyItem.create normalized blank optional fields to null'
+);
+
+let invalidVocabDateCaught = false;
+try {
+  blankVocabMeta.recordReviewSuccess(new Date('invalid-date'));
+} catch (e) {
+  if (e instanceof Error && e.name === 'InvalidVocabularyError') invalidVocabDateCaught = true;
+}
+assert(invalidVocabDateCaught, 'VocabularyItem.recordReviewSuccess rejected invalid Date');
+
+const hyphenated = IPAPhonetic.create('/ˈmʌð-ər/');
+const unhyphenated = IPAPhonetic.create('/ˈmʌðər/');
+assert(
+  hyphenated.calculateSimilarity(unhyphenated) === 1.0,
+  `IPAPhonetic similarity ignored hyphen syllable separator (got ${hyphenated.calculateSimilarity(unhyphenated)})`
+);
+
+const floatSilenceMetrics = SpeechMetrics.create({
+  wpm: 120,
+  hesitationCount: 3,
+  silenceDurations: [0.8, 0.9, 1.1],
+  totalDurationSeconds: 30,
+});
+assert(
+  floatSilenceMetrics.getTotalSilenceSeconds() === 2.8,
+  `SpeechMetrics.getTotalSilenceSeconds avoided float drift (got ${floatSilenceMetrics.getTotalSilenceSeconds()})`
+);
+
 console.log('[SUCCESS] ALL PHASE 1 DOMAIN TESTS PASSED WITH 100% SUCCESS!');

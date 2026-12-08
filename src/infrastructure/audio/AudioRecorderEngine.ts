@@ -7,6 +7,11 @@ export interface RecordedAudioResult {
   durationSeconds: number;
 }
 
+export interface AudioRecorderStopOptions {
+  persist?: boolean;
+  awaitPersist?: boolean;
+}
+
 /**
  * AudioRecorderEngine
  * High-performance audio capture using W3C MediaRecorder API.
@@ -120,7 +125,8 @@ export class AudioRecorderEngine {
 
   public async stop(
     userId: string = 'guest-user',
-    sessionId: string = `rec-session-${Date.now()}`
+    sessionId: string = `rec-session-${Date.now()}`,
+    options?: AudioRecorderStopOptions
   ): Promise<RecordedAudioResult> {
     return new Promise((resolve, reject) => {
       const recorder = this.mediaRecorder;
@@ -138,7 +144,8 @@ export class AudioRecorderEngine {
         reject(err instanceof Error ? err : new Error(String(err)));
       };
 
-      this.durationSeconds = Math.max(0.1, (Date.now() - this.startTime) / 1000);
+      this.durationSeconds =
+        this.startTime > 0 ? Math.max(0.1, (Date.now() - this.startTime) / 1000) : 0.1;
       const fallbackMime = this.selectedMimeType || 'audio/webm';
 
       recorder.onerror = (event: Event) => {
@@ -155,9 +162,48 @@ export class AudioRecorderEngine {
 
         this.resetRecorderState();
 
-        try {
-          // Save into client Dexie IndexedDB with 30-day TTL
-          await dexieDb.saveAudioRecording({
+        const shouldSkipPersist =
+          options?.persist === false ||
+          sessionId.startsWith('ephemeral-') ||
+          audioBlob.size === 0 ||
+          durationSeconds < 0.5;
+
+        const result: RecordedAudioResult = {
+          recordingId,
+          blob: audioBlob,
+          mimeType,
+          durationSeconds,
+        };
+
+        if (shouldSkipPersist) {
+          settled = true;
+          resolve(result);
+          return;
+        }
+
+        if (options?.awaitPersist === true) {
+          try {
+            await dexieDb.saveAudioRecording({
+              id: recordingId,
+              userId,
+              sessionId,
+              audioBlob,
+              mimeType,
+              durationSeconds,
+              isBookmarked: false,
+            });
+            settled = true;
+            resolve(result);
+          } catch (err) {
+            settled = true;
+            reject(err);
+          }
+          return;
+        }
+
+        // Persist in background so stop() resolves immediately without blocking voice turn-taking on IndexedDB
+        void dexieDb
+          .saveAudioRecording({
             id: recordingId,
             userId,
             sessionId,
@@ -165,19 +211,13 @@ export class AudioRecorderEngine {
             mimeType,
             durationSeconds,
             isBookmarked: false,
+          })
+          .catch((err) => {
+            console.warn('Background audio recording persistence failed:', err);
           });
 
-          settled = true;
-          resolve({
-            recordingId,
-            blob: audioBlob,
-            mimeType,
-            durationSeconds,
-          });
-        } catch (err) {
-          settled = true;
-          reject(err);
-        }
+        settled = true;
+        resolve(result);
       };
 
       try {

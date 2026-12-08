@@ -79,8 +79,8 @@ export class IPAPhonetic {
    * Zero token cost. Returns normalized similarity score between 0.0 (completely divergent) and 1.0 (exact match).
    */
   public calculateSimilarity(other: IPAPhonetic): number {
-    const s1 = this.cleanedIPA.replace(/[ˈˌ. ]/g, '');
-    const s2 = other.cleanedIPA.replace(/[ˈˌ. ]/g, '');
+    const s1 = this.cleanedIPA.replace(/[ˈˌ.\- ]/g, '');
+    const s2 = other.cleanedIPA.replace(/[ˈˌ.\- ]/g, '');
 
     if (s1 === s2) return 1.0;
     if (s1.length === 0 || s2.length === 0) return 0.0;

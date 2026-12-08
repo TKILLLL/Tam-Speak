@@ -37,12 +37,24 @@ export class WebSpeechTTSEngine {
   private chunkWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private speechGeneration = 0;
   private voicesListenerAttached = false;
+  private hasManualVoiceSelection = false;
   private inMemorySpeechRates = new Map<string, number>();
   private activeSpeech: { text: string; options?: Parameters<WebSpeechTTSEngine['speak']>[1] } | null = null;
 
   constructor() {
     this.loadSavedVoiceOverrides();
-    this.loadVoices();
+    this.preWarmVoices();
+  }
+
+  /**
+   * Safely pre-warms SpeechSynthesis voices on initialization without throwing in restricted environments.
+   */
+  public preWarmVoices(): void {
+    try {
+      this.loadVoices();
+    } catch {
+      // Safe ignore in headless/restricted environments
+    }
   }
 
   public getManualVoiceOverrides(): Record<string, string> {
@@ -110,14 +122,22 @@ export class WebSpeechTTSEngine {
     if (typeof window === 'undefined' || !window.speechSynthesis) return;
 
     const populate = () => {
-      const rawVoices = window.speechSynthesis.getVoices();
+      let rawVoices: SpeechSynthesisVoice[] = [];
+      try {
+        rawVoices = window.speechSynthesis.getVoices() || [];
+      } catch {
+        return;
+      }
       if (!rawVoices || rawVoices.length === 0) return;
 
-      const englishVoices = rawVoices.filter((v) => v.lang.toLowerCase().startsWith('en'));
+      const englishVoices = rawVoices.filter(
+        (v) => typeof v.lang === 'string' && v.lang.toLowerCase().startsWith('en')
+      );
 
       this.availableVoices = (englishVoices.length > 0 ? englishVoices : rawVoices).map((v, index) => {
         let accent: 'US' | 'UK' | 'AU' | 'Other' = 'Other';
-        const langUpper = v.lang.toUpperCase();
+        const lang = typeof v.lang === 'string' ? v.lang : '';
+        const langUpper = lang.toUpperCase();
         if (langUpper.includes('US') || langUpper === 'EN_US') accent = 'US';
         else if (langUpper.includes('GB') || langUpper.includes('UK') || langUpper === 'EN_GB') accent = 'UK';
         else if (langUpper.includes('AU') || langUpper === 'EN_AU') accent = 'AU';
@@ -125,24 +145,41 @@ export class WebSpeechTTSEngine {
         return {
           id: `voice-${index}-${v.name}`,
           name: v.name,
-          lang: v.lang,
+          lang,
           accent,
           voiceObject: v,
         };
       });
 
+      if (!this.hasManualVoiceSelection) {
+        const personaConfig = this.getPersonaConfig(this.activePersona);
+        if (personaConfig.actualVoice) {
+          this.selectedVoice = personaConfig.actualVoice;
+        }
+      }
+
       // Notify any registered listeners that voices have loaded
-      this.onVoicesLoadedCallbacks.forEach((cb) => cb());
+      this.onVoicesLoadedCallbacks.forEach((cb) => {
+        try {
+          cb();
+        } catch {
+          // Safe ignore listener failure
+        }
+      });
     };
 
     populate();
     if (!this.voicesListenerAttached) {
-      if (typeof window.speechSynthesis.addEventListener === 'function') {
-        window.speechSynthesis.addEventListener('voiceschanged', populate);
-        this.voicesListenerAttached = true;
-      } else if (window.speechSynthesis.onvoiceschanged !== undefined) {
-        window.speechSynthesis.onvoiceschanged = populate;
-        this.voicesListenerAttached = true;
+      try {
+        if (typeof window.speechSynthesis.addEventListener === 'function') {
+          window.speechSynthesis.addEventListener('voiceschanged', populate);
+          this.voicesListenerAttached = true;
+        } else if (window.speechSynthesis.onvoiceschanged !== undefined) {
+          window.speechSynthesis.onvoiceschanged = populate;
+          this.voicesListenerAttached = true;
+        }
+      } catch {
+        // Safe ignore in restricted environments
       }
     }
   }
@@ -252,10 +289,9 @@ export class WebSpeechTTSEngine {
 
   public setActivePersona(persona: string): void {
     this.activePersona = persona;
+    this.hasManualVoiceSelection = false;
     const config = this.getPersonaConfig(persona);
-    if (config.actualVoice) {
-      this.selectedVoice = config.actualVoice;
-    }
+    this.selectedVoice = config.actualVoice;
   }
 
   public setManualVoiceOverride(persona: string, voiceName: string, userId?: string | null): void {
@@ -284,6 +320,7 @@ export class WebSpeechTTSEngine {
   public setVoiceByAccent(accent: 'US' | 'UK' | 'AU'): void {
     const voice = this.availableVoices.find((v) => v.accent === accent);
     if (voice) {
+      this.hasManualVoiceSelection = true;
       this.selectedVoice = voice.voiceObject;
     }
   }
@@ -291,8 +328,44 @@ export class WebSpeechTTSEngine {
   public setVoiceByName(voiceName: string): void {
     const voice = this.availableVoices.find((v) => v.name === voiceName);
     if (voice) {
+      this.hasManualVoiceSelection = true;
       this.selectedVoice = voice.voiceObject;
     }
+  }
+
+  /**
+   * Scales chunk watchdog timeout by chunkText.length / chosenRate so long sentences
+   * at slow rates (e.g. 0.5x) are not prematurely cut off while preserving a 15s floor.
+   */
+  public static computeChunkWatchdogTimeoutMs(chunkLength: number, rate: number): number {
+    const safeLength = Number.isFinite(chunkLength) && chunkLength > 0 ? chunkLength : 0;
+    const safeRate = Number.isFinite(rate) && rate > 0 ? Math.max(0.1, rate) : 1.0;
+    return Math.max(15_000, Math.min(180_000, Math.round((safeLength * 250) / safeRate)));
+  }
+
+  private static splitLongSentence(sentence: string, maxChars = 180): string[] {
+    if (sentence.length <= maxChars) return [sentence];
+
+    const clauses = sentence
+      .split(/(?<=[,;:])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    if (clauses.length <= 1) return [sentence];
+
+    const result: string[] = [];
+    let buffer = '';
+    for (const clause of clauses) {
+      const candidate = buffer ? `${buffer} ${clause}` : clause;
+      if (candidate.length <= maxChars) {
+        buffer = candidate;
+      } else {
+        if (buffer) result.push(buffer);
+        buffer = clause;
+      }
+    }
+    if (buffer) result.push(buffer);
+    return result.length > 0 ? result : [sentence];
   }
 
   /**
@@ -355,11 +428,12 @@ export class WebSpeechTTSEngine {
       return;
     }
 
-    // Split long speech into sentence chunks to circumvent the Chrome 15-second speech cutoff bug
+    // Split long speech into sentence/clause chunks to circumvent the Chrome 15-second speech cutoff bug
     const sentences = cleanText
       .split(/(?<=[.!?\n])\s+/)
       .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+      .filter((s) => s.length > 0)
+      .flatMap((s) => WebSpeechTTSEngine.splitLongSentence(s));
 
     const chunks = sentences.length > 0 ? sentences : [cleanText];
     const personaConfig = this.getPersonaConfig(this.activePersona);
@@ -399,22 +473,36 @@ export class WebSpeechTTSEngine {
       utterance.pitch = chosenPitch;
       utterance.rate = chosenRate;
 
+      let chunkSettled = false;
+
       // Safety watchdog in case browser drops onend/onerror silently
       this.clearChunkWatchdog();
-      const timeoutMs = Math.max(15_000, Math.min(60_000, Math.round((chunkText.length * 250) / chosenRate)));
+      const timeoutMs = WebSpeechTTSEngine.computeChunkWatchdogTimeoutMs(chunkText.length, chosenRate);
       this.chunkWatchdogTimer = setTimeout(() => {
-        if (generation !== this.speechGeneration) return;
+        if (chunkSettled || generation !== this.speechGeneration) return;
+        chunkSettled = true;
+        utterance.onend = null;
+        utterance.onerror = null;
+        try {
+          if (window.speechSynthesis.speaking) {
+            window.speechSynthesis.cancel();
+          }
+        } catch {
+          // Safe ignore
+        }
         speakNextChunk();
       }, timeoutMs);
 
       utterance.onend = () => {
-        if (generation !== this.speechGeneration) return;
+        if (chunkSettled || generation !== this.speechGeneration) return;
+        chunkSettled = true;
         this.clearChunkWatchdog();
         speakNextChunk();
       };
 
       utterance.onerror = (e) => {
-        if (generation !== this.speechGeneration) return;
+        if (chunkSettled || generation !== this.speechGeneration) return;
+        chunkSettled = true;
         this.clearChunkWatchdog();
         this.isSpeaking = false;
         this.activeSpeech = null;
@@ -425,10 +513,20 @@ export class WebSpeechTTSEngine {
         options?.onError?.(new Error(`TTS Error: ${e.error}`));
       };
 
-      if (window.speechSynthesis.paused) {
-        window.speechSynthesis.resume();
+      try {
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+        window.speechSynthesis.speak(utterance);
+      } catch (err) {
+        if (chunkSettled || generation !== this.speechGeneration) return;
+        chunkSettled = true;
+        this.clearChunkWatchdog();
+        this.isSpeaking = false;
+        this.activeSpeech = null;
+        this.stopKeepAlive();
+        options?.onError?.(err instanceof Error ? err : new Error(String(err)));
       }
-      window.speechSynthesis.speak(utterance);
     };
 
     speakNextChunk();

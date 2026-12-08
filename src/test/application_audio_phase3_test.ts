@@ -8,9 +8,15 @@ import {
 } from '../infrastructure/external';
 import { SpeechNoiseFilter } from '../infrastructure/audio/SpeechNoiseFilter';
 import { AudioRecorderEngine } from '../infrastructure/audio/AudioRecorderEngine';
+import { SharedAudioContext } from '../infrastructure/audio/SharedAudioContext';
+import {
+  shouldEmitAudioLevelUpdate,
+  haveFrequencyBinsChanged,
+} from '../infrastructure/audio/useAudioAnalyzer';
 import { WebSpeechSTTEngine } from '../infrastructure/audio/WebSpeechSTTEngine';
 import { WebSpeechTTSEngine } from '../infrastructure/audio/WebSpeechTTSEngine';
 import { VietnameseEntityPhoneticNormalizer } from '../infrastructure/audio/VietnameseEntityPhoneticNormalizer';
+import { dexieDb } from '../infrastructure/database/dexie/TamSpeakDexieDatabase';
 import { TokenBucketRateLimiter } from '../infrastructure/security/TokenBucketRateLimiter';
 import { IPAPhonetic } from '../domain/value-objects/IPAPhonetic';
 import { container } from '../di/DIContainer';
@@ -702,6 +708,291 @@ async function runPhase3Tests(): Promise<void> {
     if (e instanceof PromptInjectionDetectedError) injectionUpgradeRejected = true;
   }
   assert(injectionUpgradeRejected, 'UpgradeBandScoreUseCase blocked prompt injection');
+
+  // 10. Audio Latency & Resilience Regression Tests (Non-blocking stop, Ephemeral skip, Analyzer throttling, Watchdog scaling, Use Cases)
+  console.log('Testing AudioRecorderEngine non-blocking stop, ephemeral skip, TTS watchdog scaling & use-case guards...');
+
+  // 10a. AudioRecorderEngine non-blocking stop + ephemeral/short/empty/persist:false skip + awaitPersist
+  const origMediaRecorder = (globalThis as any).MediaRecorder;
+  const origDateNow = Date.now;
+  const origSaveAudio = dexieDb.saveAudioRecording.bind(dexieDb);
+  try {
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+
+    let emitEmptyBlob = false;
+    class LatencyMockMediaRecorder {
+      public state: 'inactive' | 'recording' | 'paused' = 'inactive';
+      public mimeType = 'audio/webm';
+      public ondataavailable: ((ev: any) => void) | null = null;
+      public onstop: (() => void) | null = null;
+      public onerror: ((ev: any) => void) | null = null;
+      static isTypeSupported(t: string) {
+        return t === 'audio/webm';
+      }
+      start() {
+        this.state = 'recording';
+      }
+      stop() {
+        this.state = 'inactive';
+        if (!emitEmptyBlob) {
+          this.ondataavailable?.({ data: new Blob(['hello-audio'], { type: 'audio/webm' }) });
+        }
+        this.onstop?.();
+      }
+    }
+    (globalThis as any).MediaRecorder = LatencyMockMediaRecorder;
+
+    const dummyStream = () => ({ getTracks: () => [{ stop: () => {} }] }) as unknown as MediaStream;
+    const rec = new AudioRecorderEngine();
+
+    let saveCalls: Array<{ sessionId: string }> = [];
+    let releaseDeferredPersist: (() => void) | undefined;
+    let shouldRejectPersist = false;
+    (dexieDb as any).saveAudioRecording = async (params: any) => {
+      saveCalls.push({ sessionId: params.sessionId });
+      if (shouldRejectPersist) {
+        throw new Error('Simulated IndexedDB quota error');
+      }
+      await new Promise<void>((resolve) => {
+        releaseDeferredPersist = resolve;
+      });
+      return params.id;
+    };
+
+    // Normal >= 0.5s session resolves immediately without waiting for Dexie promise
+    await rec.start(dummyStream());
+    fakeNow += 1200; // 1.2s
+    let persistResolvedBeforeStop = false;
+    const stopPromise = rec.stop('u-fast', 'session-normal-1');
+    const recFast = await stopPromise;
+    persistResolvedBeforeStop = releaseDeferredPersist === undefined;
+    assert(recFast.durationSeconds >= 1.1, 'Recorded duration captured accurately');
+    assert(saveCalls.length === 1 && saveCalls[0]!.sessionId === 'session-normal-1', 'Background Dexie save triggered');
+    assert(!persistResolvedBeforeStop, 'stop() resolved immediately while Dexie save remained pending in background');
+    const triggerPersistDone = releaseDeferredPersist as (() => void) | undefined;
+    triggerPersistDone?.();
+    releaseDeferredPersist = undefined;
+
+    // Ephemeral session skips Dexie completely
+    saveCalls = [];
+    await rec.start(dummyStream());
+    fakeNow += 1500;
+    const ephemeralRes = await rec.stop('u-fast', 'ephemeral-speaking-ai');
+    assert(ephemeralRes.blob.size > 0 && saveCalls.length === 0, 'ephemeral- session skipped Dexie persistence');
+
+    // options.persist === false skips Dexie completely
+    await rec.start(dummyStream());
+    fakeNow += 1500;
+    await rec.stop('u-fast', 'session-no-persist', { persist: false });
+    assert(saveCalls.length === 0, 'options.persist === false skipped Dexie persistence');
+
+    // duration < 0.5s skips Dexie completely
+    await rec.start(dummyStream());
+    fakeNow += 200; // 0.2s
+    await rec.stop('u-fast', 'session-too-short');
+    assert(saveCalls.length === 0, 'duration < 0.5s skipped Dexie persistence');
+
+    // empty blob skips Dexie completely
+    emitEmptyBlob = true;
+    await rec.start(dummyStream());
+    fakeNow += 1500;
+    const emptyRes = await rec.stop('u-fast', 'session-empty-blob');
+    assert(emptyRes.blob.size === 0 && saveCalls.length === 0, 'empty audioBlob skipped Dexie persistence');
+    emitEmptyBlob = false;
+
+    // awaitPersist: true waits and propagates Dexie rejection
+    shouldRejectPersist = true;
+    await rec.start(dummyStream());
+    fakeNow += 1500;
+    let awaitPersistFailed = false;
+    try {
+      await rec.stop('u-fast', 'session-await-fail', { awaitPersist: true });
+    } catch {
+      awaitPersistFailed = true;
+    }
+    assert(awaitPersistFailed, 'options.awaitPersist === true awaited Dexie and propagated error');
+
+    // Background failure does not throw or reject stop()
+    await rec.start(dummyStream());
+    fakeNow += 1500;
+    const bgFailRes = await rec.stop('u-fast', 'session-bg-fail');
+    assert(bgFailRes.recordingId.startsWith('rec-'), 'Background Dexie error did not fail stop()');
+    await new Promise((r) => setTimeout(r, 5));
+  } finally {
+    Date.now = origDateNow;
+    (dexieDb as any).saveAudioRecording = origSaveAudio;
+    if (origMediaRecorder === undefined) {
+      delete (globalThis as any).MediaRecorder;
+    } else {
+      (globalThis as any).MediaRecorder = origMediaRecorder;
+    }
+  }
+
+  // 10b. SharedAudioContext.publishLevel & analyzer delta throttling helpers
+  const publishedLevels: number[] = [];
+  const unsubLevel = SharedAudioContext.subscribeLevel((lvl) => publishedLevels.push(lvl));
+  SharedAudioContext.publishLevel(0.42);
+  SharedAudioContext.publishLevel(NaN);
+  SharedAudioContext.publishLevel(1.8);
+  unsubLevel();
+  assert(
+    publishedLevels.length === 3 &&
+      publishedLevels[0] === 0.42 &&
+      publishedLevels[1] === 0 &&
+      publishedLevels[2] === 1,
+    `SharedAudioContext.publishLevel sanitized & broadcast levels (${JSON.stringify(publishedLevels)})`
+  );
+  assert(!shouldEmitAudioLevelUpdate(0.5, 0.51), 'Sub-threshold audio level delta suppressed');
+  assert(shouldEmitAudioLevelUpdate(0.5, 0.55), 'Meaningful audio level delta emitted');
+  assert(shouldEmitAudioLevelUpdate(0.05, 0), 'Snap to zero audio level emitted');
+  assert(
+    !haveFrequencyBinsChanged(new Array(32).fill(10), new Array(32).fill(12)),
+    'Sub-threshold frequency bin changes suppressed'
+  );
+  assert(
+    haveFrequencyBinsChanged(new Array(32).fill(10), [20, ...new Array(31).fill(10)]),
+    'Meaningful frequency bin change emitted'
+  );
+
+  // 10c. WebSpeechTTSEngine watchdog timeout scaling, safe pre-warm, and persona voice refresh
+  const shortNormalTimeout = WebSpeechTTSEngine.computeChunkWatchdogTimeoutMs(20, 1.0);
+  assert(shortNormalTimeout === 15_000, `Short chunk keeps 15s floor (got ${shortNormalTimeout})`);
+  const slowLongTimeout = WebSpeechTTSEngine.computeChunkWatchdogTimeoutMs(240, 0.5);
+  assert(
+    slowLongTimeout === 120_000,
+    `240-char chunk at 0.5x rate scales to 120s instead of 60s cutoff (got ${slowLongTimeout})`
+  );
+  const veryLongTimeout = WebSpeechTTSEngine.computeChunkWatchdogTimeoutMs(500, 0.5);
+  assert(veryLongTimeout === 180_000, `Watchdog scales up to 180s ceiling (got ${veryLongTimeout})`);
+
+  const origWin2 = (globalThis as any).window;
+  const origUtt2 = (globalThis as any).SpeechSynthesisUtterance;
+  try {
+    let voicesChangedCb: (() => void) | null = null;
+    let shouldThrowVoices = true;
+    const loadedVoices = [
+      { name: 'Google US English', lang: 'en-US' },
+      { name: 'Google UK English Male', lang: 'en-GB' },
+    ];
+    const spokenSlowChunks: any[] = [];
+    (globalThis as any).SpeechSynthesisUtterance = class {
+      text: string;
+      voice: any = null;
+      pitch = 1;
+      rate = 1;
+      onend: any = null;
+      onerror: any = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    };
+    (globalThis as any).window = {
+      speechSynthesis: {
+        speaking: false,
+        paused: false,
+        pending: false,
+        getVoices() {
+          if (shouldThrowVoices) throw new Error('Restricted speech synthesis');
+          return loadedVoices;
+        },
+        addEventListener(evt: string, cb: () => void) {
+          if (evt === 'voiceschanged') voicesChangedCb = cb;
+        },
+        cancel() {},
+        pause() {},
+        resume() {},
+        speak(u: any) {
+          spokenSlowChunks.push(u);
+          queueMicrotask(() => u.onend?.());
+        },
+      },
+    };
+
+    // Safe pre-warm even when getVoices throws
+    const safeTts = new WebSpeechTTSEngine();
+    safeTts.setActivePersona('Charon (UK)');
+    shouldThrowVoices = false;
+    const triggerVoicesChanged = voicesChangedCb as (() => void) | null;
+    triggerVoicesChanged?.();
+    assert(
+      safeTts.getPersonaConfig('Charon (UK)').mappedVoiceName === 'Google UK English Male',
+      'Async voiceschanged populated persona voices cleanly'
+    );
+
+    const longSentence =
+      'Although urban infrastructure has expanded rapidly over the past decade, many commuters still encounter severe congestion during peak hours, which significantly affects daily productivity and overall quality of life.';
+    let slowSpeakFinished = false;
+    safeTts.speak(longSentence, {
+      rate: 0.5,
+      onEnd: () => {
+        slowSpeakFinished = true;
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert(
+      slowSpeakFinished && spokenSlowChunks.length >= 2,
+      `Long sentence split cleanly on clauses and completed at 0.5x rate (chunks=${spokenSlowChunks.length})`
+    );
+    safeTts.stop();
+  } finally {
+    if (origWin2 === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = origWin2;
+    if (origUtt2 === undefined) delete (globalThis as any).SpeechSynthesisUtterance;
+    else (globalThis as any).SpeechSynthesisUtterance = origUtt2;
+  }
+
+  // 10d. UseCase pre-AI validation guards
+  let roleplayAiCalled = false;
+  const guardedRpRepo = {
+    ...mockSessionRepo,
+    findById: async () => roleplaySess,
+  };
+  const guardedRpAi = {
+    ...mockAIGateway,
+    generateRoleplayReply: async () => {
+      roleplayAiCalled = true;
+      return mockAIGateway.generateRoleplayReply();
+    },
+  };
+  const guardedRpUC = new ChatRoleplayUseCase(guardedRpRepo, guardedRpAi, new TokenBucketRateLimiter());
+  let emptyMsgRejected = false;
+  try {
+    await guardedRpUC.execute({
+      sessionId: 'rp-1',
+      userId: 'rp-owner',
+      systemInstruction: 'Act as host',
+      userMessage: '   ',
+      timestampSeconds: 1,
+    });
+  } catch {
+    emptyMsgRejected = true;
+  }
+  assert(emptyMsgRejected && !roleplayAiCalled, 'ChatRoleplayUseCase rejected empty message before calling AI');
+
+  const { ChatSpeakingAIUseCase } = await import('../application/use-cases/ChatSpeakingAIUseCase');
+  let speakingAiCalled = false;
+  const guardedSpeakingUC = new ChatSpeakingAIUseCase(
+    {
+      ...mockAIGateway,
+      chatSpeakingAI: async (p: any) => {
+        speakingAiCalled = true;
+        return mockAIGateway.chatSpeakingAI(p);
+      },
+    },
+    new TokenBucketRateLimiter()
+  );
+  let emptySpeakingRejected = false;
+  try {
+    await guardedSpeakingUC.execute({
+      userId: 'u-1',
+      rawSttInput: '   ',
+      conversationHistory: [],
+    });
+  } catch (e) {
+    if (e instanceof InvalidRawDataError) emptySpeakingRejected = true;
+  }
+  assert(emptySpeakingRejected && !speakingAiCalled, 'ChatSpeakingAIUseCase rejected empty input before calling AI');
 
   console.log('[SUCCESS] ALL PHASE 3 AUDIO, 0-TOKEN & USE CASES TESTS PASSED WITH 100% SUCCESS!');
 }

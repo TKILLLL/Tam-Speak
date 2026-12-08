@@ -70,6 +70,9 @@ export class User {
       throw new InvalidUserError('User ID is required.');
     }
 
+    if (typeof params.displayName !== 'string') {
+      throw new InvalidUserError('Display name must be between 1 and 100 characters.');
+    }
     const trimmedName = params.displayName.trim();
     if (trimmedName.length === 0 || trimmedName.length > 100) {
       throw new InvalidUserError('Display name must be between 1 and 100 characters.');
@@ -111,6 +114,9 @@ export class User {
 
   // Business Methods
   public updateDisplayName(newName: string): void {
+    if (typeof newName !== 'string') {
+      throw new InvalidUserError('Display name must be between 1 and 100 characters.');
+    }
     const trimmed = newName.trim();
     if (trimmed.length === 0 || trimmed.length > 100) {
       throw new InvalidUserError('Display name must be between 1 and 100 characters.');

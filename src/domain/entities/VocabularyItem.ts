@@ -74,6 +74,12 @@ export class VocabularyItem {
     this._updatedAt = props.updatedAt;
   }
 
+  private static assertValidDate(date: Date, label: string): void {
+    if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+      throw new InvalidVocabularyError(`${label} must be a valid Date.`);
+    }
+  }
+
   private static toLocalDateString(date: Date): string {
     const year = date.getFullYear();
     const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -123,8 +129,8 @@ export class VocabularyItem {
       word: cleanedWord,
       ipa: params.ipa ?? null,
       definitionEn,
-      definitionVi: params.definitionVi?.trim() ?? null,
-      exampleSentence: params.exampleSentence?.trim() ?? null,
+      definitionVi: params.definitionVi?.trim() || null,
+      exampleSentence: params.exampleSentence?.trim() || null,
       collocations: params.collocations ?? [],
       synonyms: params.synonyms ?? [],
       masteryLevel: 1,
@@ -161,7 +167,8 @@ export class VocabularyItem {
    * and schedules the next review date accordingly.
    */
   public recordReviewSuccess(reviewDate: Date = new Date()): void {
-    this._masteryLevel = Math.min(5, this._masteryLevel + 1);
+    VocabularyItem.assertValidDate(reviewDate, 'Review date');
+    this._masteryLevel = Math.max(1, Math.min(5, this._masteryLevel + 1));
     this._lastReviewedAt = reviewDate;
 
     const intervalDays = VocabularyItem.REVIEW_INTERVALS_DAYS[this._masteryLevel] ?? 1;
@@ -173,6 +180,7 @@ export class VocabularyItem {
    * Resets word to Level 1 due to recall failure and schedules it for immediate review tomorrow.
    */
   public recordReviewFailure(reviewDate: Date = new Date()): void {
+    VocabularyItem.assertValidDate(reviewDate, 'Review date');
     this._masteryLevel = 1;
     this._lastReviewedAt = reviewDate;
 
@@ -181,6 +189,7 @@ export class VocabularyItem {
   }
 
   public isDueForReview(currentDate: Date = new Date()): boolean {
+    VocabularyItem.assertValidDate(currentDate, 'Current date');
     const todayStr = VocabularyItem.toLocalDateString(currentDate);
     return this._nextReviewDate <= todayStr;
   }
