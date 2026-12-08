@@ -1,4 +1,5 @@
 import { CollocationSuggestion } from '../../domain/interfaces/IDictionaryGateway';
+import { BoundedAsyncCache } from './lruDedupCache';
 
 interface DatamuseResultItem {
   word: string;
@@ -16,6 +17,13 @@ interface DatamuseResultItem {
 export class DatamuseAdapter {
   private static readonly BASE_URL = 'https://api.datamuse.com/words';
   private static readonly REQUEST_TIMEOUT_MS = 5000;
+  private readonly collocationsCache = new BoundedAsyncCache<CollocationSuggestion[]>(150);
+  private readonly synonymsCache = new BoundedAsyncCache<string[]>(150);
+
+  public hasCachedCollocations(word: string): boolean {
+    const cleaned = word.trim().toLowerCase();
+    return Boolean(cleaned && this.collocationsCache.has(cleaned));
+  }
 
   private async fetchJsonWithTimeout<T>(url: string): Promise<T | null> {
     const controller = new AbortController();
@@ -39,59 +47,65 @@ export class DatamuseAdapter {
     const cleaned = word.trim().toLowerCase();
     if (!cleaned) return [];
 
-    try {
-      // 1. Fetch frequent words that follow this word (e.g., 'make' -> 'decision')
-      const followersPromise = this.fetchJsonWithTimeout<DatamuseResultItem[]>(
-        `${DatamuseAdapter.BASE_URL}?rel_bga=${encodeURIComponent(cleaned)}&max=10`
-      );
-      // 2. Fetch frequent words that precede this word (e.g., 'decision' -> 'make', 'difficult')
-      const predecessorsPromise = this.fetchJsonWithTimeout<DatamuseResultItem[]>(
-        `${DatamuseAdapter.BASE_URL}?rel_bgb=${encodeURIComponent(cleaned)}&max=10`
-      );
+    return this.collocationsCache.getOrFetch(cleaned, async () => {
+      try {
+        // 1. Fetch frequent words that follow this word (e.g., 'make' -> 'decision')
+        const followersPromise = this.fetchJsonWithTimeout<DatamuseResultItem[]>(
+          `${DatamuseAdapter.BASE_URL}?rel_bga=${encodeURIComponent(cleaned)}&max=10`
+        );
+        // 2. Fetch frequent words that precede this word (e.g., 'decision' -> 'make', 'difficult')
+        const predecessorsPromise = this.fetchJsonWithTimeout<DatamuseResultItem[]>(
+          `${DatamuseAdapter.BASE_URL}?rel_bgb=${encodeURIComponent(cleaned)}&max=10`
+        );
 
-      const [followersRes, predecessorsRes] = await Promise.allSettled([
-        followersPromise,
-        predecessorsPromise,
-      ]);
+        const [followersRes, predecessorsRes] = await Promise.allSettled([
+          followersPromise,
+          predecessorsPromise,
+        ]);
 
-      const followers =
-        followersRes.status === 'fulfilled' && Array.isArray(followersRes.value)
-          ? followersRes.value
-          : [];
-      const predecessors =
-        predecessorsRes.status === 'fulfilled' && Array.isArray(predecessorsRes.value)
-          ? predecessorsRes.value
-          : [];
+        const followersRaw = followersRes.status === 'fulfilled' ? followersRes.value : null;
+        const predecessorsRaw = predecessorsRes.status === 'fulfilled' ? predecessorsRes.value : null;
+        const hadSuccess = Array.isArray(followersRaw) || Array.isArray(predecessorsRaw);
 
-      const suggestions: CollocationSuggestion[] = [];
+        const followers = Array.isArray(followersRaw) ? followersRaw : [];
+        const predecessors = Array.isArray(predecessorsRaw) ? predecessorsRaw : [];
 
-      for (const item of followers) {
-        suggestions.push({
-          phrase: `${cleaned} ${item.word}`,
-          score: item.score,
-        });
+        const suggestions: CollocationSuggestion[] = [];
+
+        for (const item of followers) {
+          const token = typeof item?.word === 'string' ? item.word.trim() : '';
+          if (!token || !Number.isFinite(item.score)) continue;
+          suggestions.push({
+            phrase: `${cleaned} ${token}`,
+            score: item.score,
+          });
+        }
+
+        for (const item of predecessors) {
+          const token = typeof item?.word === 'string' ? item.word.trim() : '';
+          if (!token || !Number.isFinite(item.score)) continue;
+          suggestions.push({
+            phrase: `${token} ${cleaned}`,
+            score: item.score,
+          });
+        }
+
+        // Sort by frequency score descending and deduplicate
+        const seen = new Set<string>();
+        const result = suggestions
+          .filter((s) => {
+            if (seen.has(s.phrase)) return false;
+            seen.add(s.phrase);
+            return true;
+          })
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 15);
+
+        return { value: result, cacheable: hadSuccess };
+      } catch {
+        return { value: [], cacheable: false };
       }
-
-      for (const item of predecessors) {
-        suggestions.push({
-          phrase: `${item.word} ${cleaned}`,
-          score: item.score,
-        });
-      }
-
-      // Sort by frequency score descending and deduplicate
-      const seen = new Set<string>();
-      return suggestions
-        .filter((s) => {
-          if (seen.has(s.phrase)) return false;
-          seen.add(s.phrase);
-          return true;
-        })
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 15);
-    } catch {
-      return [];
-    }
+    });
   }
 
   /**
@@ -101,9 +115,17 @@ export class DatamuseAdapter {
     const cleaned = word.trim().toLowerCase();
     if (!cleaned) return [];
 
-    const results = await this.fetchJsonWithTimeout<DatamuseResultItem[]>(
-      `${DatamuseAdapter.BASE_URL}?rel_syn=${encodeURIComponent(cleaned)}&max=10`
-    );
-    return Array.isArray(results) ? results.map((r) => r.word) : [];
+    return this.synonymsCache.getOrFetch(cleaned, async () => {
+      const results = await this.fetchJsonWithTimeout<DatamuseResultItem[]>(
+        `${DatamuseAdapter.BASE_URL}?rel_syn=${encodeURIComponent(cleaned)}&max=10`
+      );
+      if (!Array.isArray(results)) {
+        return { value: [], cacheable: false };
+      }
+      const words = results
+        .map((r) => (typeof r?.word === 'string' ? r.word.trim() : ''))
+        .filter(Boolean);
+      return { value: words, cacheable: true };
+    });
   }
 }

@@ -6,19 +6,31 @@ import {
   isLocationUnsupportedError,
   GEMINI_DIRECT_BASE_URL,
   GEMINI_PROXY_BASE_URL,
+  blobToBase64,
 } from '../infrastructure/ai';
 import { AIService, setPersonalApiKey, clearPersonalApiKey } from '../infrastructure/ai/AIService';
+import {
+  GEMINI_CHAT_MODEL_PRIORITY,
+  getSharedDiscoveredModels,
+  setSharedDiscoveredModels,
+} from '../infrastructure/ai/GeminiModels';
 import { normalizeGeminiContents } from '../infrastructure/ai/normalizeGeminiContents';
 import { CircuitBreaker } from '../infrastructure/security/CircuitBreaker';
 import { IAIProviderStrategy } from '../infrastructure/ai/providers/IAIProviderStrategy';
 import { GeminiProviderStrategy } from '../infrastructure/ai/providers/GeminiProviderStrategy';
 import { GroqProviderStrategy } from '../infrastructure/ai/providers/GroqProviderStrategy';
 import { OpenRouterProviderStrategy } from '../infrastructure/ai/providers/OpenRouterProviderStrategy';
-import { GeminiStreamingService, SentenceTTSQueue } from '../infrastructure/ai/GeminiStreamingService';
+import {
+  GeminiStreamingService,
+  SentenceSplitter,
+  SentenceTTSQueue,
+} from '../infrastructure/ai/GeminiStreamingService';
 import { PhoneticAlignmentEngine } from '../infrastructure/external/PhoneticAlignmentEngine';
 import { DatamuseAdapter } from '../infrastructure/external/DatamuseAdapter';
 import { FreeTranslateAdapter } from '../infrastructure/external/FreeTranslateAdapter';
+import { UnifiedDictionaryGateway } from '../infrastructure/external/UnifiedDictionaryGateway';
 import { IPAPhonetic } from '../domain/value-objects/IPAPhonetic';
+import { useTamSpeakStore } from '../presentation/store';
 
 async function main() {
   console.log('Testing audio payload normalization, transcript comparison, model fallback and cooldown...');
@@ -144,6 +156,8 @@ async function main() {
 
   // 4. AIService: 404 fallback must try consecutive model indices (not skip index 1) & reset cooldown on key change
   const aiSvc = new AIService();
+  useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+  setSharedDiscoveredModels([]);
   setPersonalApiKey('test-key-1');
   const requestedModels: string[] = [];
   const requestedUrls: string[] = [];
@@ -175,6 +189,41 @@ async function main() {
   } finally {
     globalThis.fetch = originalFetch;
     clearPersonalApiKey();
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.8-flash');
+  }
+
+  // 4b. AIService model selection priority: activeAIProvider -> shared discovered models -> fallback chain
+  setPersonalApiKey('test-key-priority');
+  setSharedDiscoveredModels(['gemini-2.5-flash']);
+  useTamSpeakStore.getState().setActiveAIProvider('gemini-2.5-pro');
+  const priorityOrderTried: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    const match = url.match(/models\/([^:]+):generateContent/);
+    if (match?.[1]) priorityOrderTried.push(match[1]);
+    if (priorityOrderTried.length === 1) {
+      return new Response('not found', { status: 404 });
+    }
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'Discovered model succeeded' }] } }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const priorityReply = await aiSvc.generateContent({
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'hello' }],
+    });
+    assert.equal(priorityReply, 'Discovered model succeeded');
+    assert.deepEqual(
+      priorityOrderTried,
+      ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      'AIService must try activeAIProvider first, then shared discovered models before fallback chain',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearPersonalApiKey();
+    setSharedDiscoveredModels([]);
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.8-flash');
   }
 
   // Empty Retry-After header must not parse as 0ms, and setPersonalApiKey resets rateLimitUntil
@@ -463,6 +512,303 @@ async function main() {
   } finally {
     globalThis.fetch = originalFetch;
     clearPersonalApiKey();
+  }
+
+  // 8. Streaming default model, pre-stream 404/503 fallback & SentenceSplitter clause splitting
+  const defaultStreamModels: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    const match = url.match(/models\/([^:]+):streamGenerateContent/);
+    if (match?.[1]) defaultStreamModels.push(match[1]);
+    if (defaultStreamModels.length === 1) {
+      return new Response('model missing', { status: 404 });
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('data: {"candidates":[{"content":{"parts":[{"text":"Stream recovered."}]}}]}\n\n')
+        );
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  }) as typeof fetch;
+  try {
+    const streamed = await streamingService.streamReply({
+      apiKey: 'test-key-stream',
+      history: [{ role: 'user', text: 'Hello' }],
+      onSentence: () => undefined,
+    });
+    assert.equal(streamed, 'Stream recovered.');
+    assert.deepEqual(
+      defaultStreamModels,
+      [GEMINI_CHAT_MODEL_PRIORITY[0], GEMINI_CHAT_MODEL_PRIORITY[1]],
+      'streamReply must default to GEMINI_CHAT_MODEL_PRIORITY[0] and fall back to next on pre-stream 404',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Pre-stream 503 fallback capped at 2 attempts
+  const stream503Models: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    const match = url.match(/models\/([^:]+):streamGenerateContent/);
+    if (match?.[1]) stream503Models.push(match[1]);
+    return new Response('overloaded', { status: 503 });
+  }) as typeof fetch;
+  try {
+    await assert.rejects(
+      () =>
+        streamingService.streamReply({
+          apiKey: 'test-key-stream-503',
+          model: GEMINI_CHAT_MODEL_PRIORITY[0],
+          history: [{ role: 'user', text: 'Hello' }],
+          onSentence: () => undefined,
+        }),
+      /\(503\)/,
+    );
+    assert.equal(stream503Models.length, 2, 'streamReply 404/503 fallback must be capped at 2 attempts');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // SentenceSplitter clause splitting: flushes natural clauses >= 55 chars while preserving short sentences & numbers
+  const splitter = new SentenceSplitter();
+  assert.deepEqual(splitter.push('Well, how are you? '), ['Well, how are you?']);
+  assert.deepEqual(splitter.push('There are 1,000,000 stars here. '), ['There are 1,000,000 stars here.']);
+  const clauseOut = splitter.push(
+    'I love exploring vibrant night markets across Southeast Asia, especially when traveling with friends.'
+  );
+  assert.deepEqual(clauseOut, [
+    'I love exploring vibrant night markets across Southeast Asia,',
+    'especially when traveling with friends.',
+  ]);
+  assert.equal(splitter.flush(), null);
+
+  // 9. ResilientAIGateway.refreshAvailableModels: per-key in-flight dedup + 10-minute TTL cache + shared models
+  const discoveryGateway = new ResilientAIGateway({ geminiKeys: ['key-discover-1'] });
+  let listModelsCalls = 0;
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    if (url.includes('/models?')) {
+      listModelsCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response(JSON.stringify({
+        models: [
+          { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-live-2.5-flash', supportedGenerationMethods: ['bidiGenerateContent'] },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('{}', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const [d1, d2] = await Promise.all([
+      discoveryGateway.refreshAvailableModels('key-discover-1'),
+      discoveryGateway.refreshAvailableModels('key-discover-1'),
+    ]);
+    const d3 = await discoveryGateway.refreshAvailableModels('key-discover-1');
+    assert.equal(listModelsCalls, 1, 'refreshAvailableModels must deduplicate concurrent calls and serve 10m TTL cache');
+    assert.deepEqual(d1, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.deepEqual(d2, d1);
+    assert.deepEqual(d3, d1);
+    assert.deepEqual(discoveryGateway.getDiscoveredModels(), ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.deepEqual(getSharedDiscoveredModels(), ['gemini-2.5-flash', 'gemini-2.5-pro']);
+
+    // Different key uses independent cache entry
+    await discoveryGateway.refreshAvailableModels('key-discover-2');
+    assert.equal(listModelsCalls, 2);
+  } finally {
+    discoveryGateway.clearPersonalKeys();
+    globalThis.fetch = originalFetch;
+  }
+
+  // 10. AIService.generateVocabHints: in-flight deduplication + per-caller AbortSignal + shared blobToBase64
+  setPersonalApiKey('test-key-vocab');
+  let vocabFetchCount = 0;
+  globalThis.fetch = (async (_input, init) => {
+    vocabFetchCount += 1;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (init?.signal?.aborted) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    return new Response(JSON.stringify({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              activeKeywords: [{ word: 'sustainable', ipa: '/səˈsteɪnəbl/', band: '8.0', meaningVi: 'ben vung', example: 'Sustainable energy matters.' }],
+              collocations: [{ phrase: 'renewable energy', meaningVi: 'nang luong tai tao', example: 'We invest in renewable energy.' }],
+              idioms: [{ idiom: 'a breath of fresh air', ipa: '/ə breθ əv freʃ eər/', meaningEn: 'something refreshing', meaningVi: 'lan gio moi', example: 'The park is a breath of fresh air.' }],
+            }),
+          }],
+        },
+      }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const abortA = new AbortController();
+    const promiseA = aiSvc.generateVocabHints('Environment', 'How can we reduce pollution?', abortA.signal);
+    const promiseB = aiSvc.generateVocabHints('Environment', 'How can we reduce pollution?');
+    abortA.abort();
+    await assert.rejects(() => promiseA, (err: Error) => err.name === 'AbortError');
+    const hintsB = await promiseB;
+    const hintsCached = await aiSvc.generateVocabHints('Environment', 'How can we reduce pollution?');
+    assert.equal(vocabFetchCount, 1, 'generateVocabHints must deduplicate concurrent calls and hit cache afterwards');
+    assert.equal(hintsB.activeKeywords[0]?.word, 'sustainable');
+    assert.equal(hintsCached.activeKeywords[0]?.word, 'sustainable');
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearPersonalApiKey();
+  }
+
+  // Shared blobToBase64 utility works cleanly across runtimes
+  const encodedAudio = await blobToBase64(new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/webm' }));
+  assert.equal(encodedAudio, 'AQID');
+
+  // 11. AIService.generateExaminerTurn maxOutputTokens=500 & evaluatePlacementTest fatal error propagation
+  setPersonalApiKey('test-key-placement');
+  let capturedExaminerMaxTokens: number | undefined;
+  globalThis.fetch = (async (_input, init) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    capturedExaminerMaxTokens = body?.generationConfig?.maxOutputTokens;
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: '{"feedbackTransition":"Nice","nextQuestion":"Why?"}' }] } }],
+    }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await aiSvc.generateExaminerTurn({
+      topicTitle: 'Books',
+      currentQuestion: 'Do you read?',
+      userAnswer: 'Yes, daily.',
+    });
+    assert.equal(capturedExaminerMaxTokens, 500, 'generateExaminerTurn must cap maxOutputTokens at 500');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Bad API key (401) and geo-block (400) must rethrow in evaluatePlacementTest instead of fake Band 6.0
+  globalThis.fetch = (async () => new Response('unauthorized', { status: 401 })) as typeof fetch;
+  try {
+    await assert.rejects(
+      () => aiSvc.evaluatePlacementTest([{ question: 'Q1', answer: 'A1' }]),
+      (err: any) => err?.isFatalAuthOrClientError === true,
+      'evaluatePlacementTest must rethrow HTTP 401 fatal auth error',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  globalThis.fetch = (async () => new Response(location400Payload, { status: 400 })) as typeof fetch;
+  try {
+    await assert.rejects(
+      () => aiSvc.evaluatePlacementTest([{ question: 'Q1', answer: 'A1' }]),
+      (err: any) => err?.message === expectedLocationMsg && err?.isFatalAuthOrClientError === true,
+      'evaluatePlacementTest must rethrow HTTP 400 geo-block error',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearPersonalApiKey();
+  }
+
+  // 12. UnifiedDictionaryGateway: bounded LRU cache + in-flight dedup & failure non-caching
+  const dictGateway = new UnifiedDictionaryGateway();
+  let dictCalls = 0;
+  let datamuseCalls = 0;
+  let gtxCalls = 0;
+  let ltCalls = 0;
+  let failTransientCalls = true;
+
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    if (url.includes('api.dictionaryapi.dev')) {
+      dictCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response(JSON.stringify([{
+        word: 'eloquent',
+        phonetic: '/ˈel.ə.kwənt/',
+        meanings: [{ partOfSpeech: 'adjective', definitions: [{ definition: 'Fluent and persuasive.' }], synonyms: ['articulate'], antonyms: [] }],
+      }]), { status: 200 });
+    }
+    if (url.includes('api.datamuse.com')) {
+      datamuseCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response(JSON.stringify([{ word: 'fluent', score: 850 }]), { status: 200 });
+    }
+    if (url.includes('translate.googleapis.com')) {
+      gtxCalls += 1;
+      if (failTransientCalls) {
+        return new Response('', { status: 503 });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response(JSON.stringify([[['xin chao', 'hello']]]), { status: 200 });
+    }
+    if (url.includes('api.mymemory.translated.net')) {
+      return new Response('', { status: 503 });
+    }
+    if (url.includes('api.languagetool.org')) {
+      ltCalls += 1;
+      if (failTransientCalls) {
+        return new Response('', { status: 500 });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Response(JSON.stringify({
+        matches: [{ message: 'Use goes', offset: 4, length: 2, replacements: [{ value: 'goes' }], rule: { id: 'GRAMMAR' } }],
+      }), { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+  try {
+    const [w1, w2] = await Promise.all([
+      dictGateway.lookupWord('Eloquent'),
+      dictGateway.lookupWord('eloquent'),
+    ]);
+    const w3 = await dictGateway.lookupWord('eloquent');
+    assert.equal(dictCalls, 1, 'lookupWord must deduplicate concurrent requests and hit LRU cache');
+    assert.equal(w1?.word, 'eloquent');
+    assert.equal(w2?.word, 'eloquent');
+    assert.equal(w3?.word, 'eloquent');
+
+    const [c1, c2] = await Promise.all([
+      dictGateway.getCollocations('speech'),
+      dictGateway.getCollocations('speech'),
+    ]);
+    const c3 = await dictGateway.getCollocations('speech');
+    assert.equal(datamuseCalls, 2, 'getCollocations must make only 1 followers+predecessors pair for concurrent+cached calls');
+    assert.ok(c1.length > 0 && c2.length === c1.length && c3.length === c1.length);
+
+    // Transient failures must NOT poison translate/grammar caches
+    const failedTx = await dictGateway.translateText('hello', 'en', 'vi');
+    assert.equal(failedTx, 'hello');
+    const failedLt = await dictGateway.checkGrammar('She go home.');
+    assert.deepEqual(failedLt, []);
+
+    failTransientCalls = false;
+    const [tx1, tx2] = await Promise.all([
+      dictGateway.translateText('hello', 'en', 'vi'),
+      dictGateway.translateText('hello', 'en', 'vi'),
+    ]);
+    const tx3 = await dictGateway.translateText('hello', 'en', 'vi');
+    assert.equal(tx1, 'xin chao');
+    assert.equal(tx2, 'xin chao');
+    assert.equal(tx3, 'xin chao');
+    assert.equal(gtxCalls, 2, 'translateText must retry after transient failure and then deduplicate/cache success');
+
+    const [g1, g2] = await Promise.all([
+      dictGateway.checkGrammar('She go home.'),
+      dictGateway.checkGrammar('She go home.'),
+    ]);
+    const g3 = await dictGateway.checkGrammar('She go home.');
+    assert.equal(g1.length, 1);
+    assert.equal(g2.length, 1);
+    assert.equal(g3.length, 1);
+    assert.equal(ltCalls, 2, 'checkGrammar must retry after transient failure and then deduplicate/cache success');
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 
   console.log('[SUCCESS] AI regression tests passed.');

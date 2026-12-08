@@ -14,3 +14,28 @@ export const GEMINI_CHAT_MODEL_PRIORITY = [
   'gemini-4-argon',
   'gemini-4-carbon',
 ] as const;
+
+const NON_CHAT_GEMINI_MODEL_PATTERN =
+  /live|tts|transcribe|translate|image|embedding|omni|lyria|robotics|research|agent/i;
+
+let sharedDiscoveredModels: string[] = [];
+
+/** Returns whether a model ID represents a valid Gemini text/chat generateContent model. */
+export function isValidGeminiChatModel(modelId: unknown): modelId is string {
+  if (typeof modelId !== 'string') return false;
+  const trimmed = modelId.trim();
+  if (!trimmed || /\s/.test(trimmed) || !/^gemini-/i.test(trimmed)) return false;
+  return !NON_CHAT_GEMINI_MODEL_PATTERN.test(trimmed);
+}
+
+/** Reads the shared account-discovered Gemini models populated by ResilientAIGateway. */
+export function getSharedDiscoveredModels(): string[] {
+  return [...sharedDiscoveredModels];
+}
+
+/** Updates the shared account-discovered Gemini models across AI services. */
+export function setSharedDiscoveredModels(models: readonly string[]): void {
+  sharedDiscoveredModels = [
+    ...new Set(models.map((m) => m.trim()).filter((m) => isValidGeminiChatModel(m))),
+  ];
+}

@@ -52,3 +52,24 @@ export async function fetchGemini(path: string, init: RequestInit = {}): Promise
     throw err;
   }
 }
+
+/** Converts a Blob to a raw base64 payload (without data URL prefix) for Gemini inlineData. */
+export function blobToBase64(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+      reader.onerror = () => reject(reader.error || new Error('Could not read recorded audio.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+  return blob.arrayBuffer().then((buffer) => {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  });
+}

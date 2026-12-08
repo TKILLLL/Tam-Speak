@@ -5,13 +5,14 @@
  */
 import { normalizeGeminiContents } from './normalizeGeminiContents';
 import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
+import { GEMINI_CHAT_MODEL_PRIORITY } from './GeminiModels';
 import {
   fetchGemini,
   formatLocationUnsupportedMessage,
   isLocationUnsupportedError,
 } from './geminiFetch';
 export const GEMINI_VOICE_CONFIG = {
-  model: 'gemini-2.0-flash',
+  model: GEMINI_CHAT_MODEL_PRIORITY[0],
   temperature: 0.6,
   topP: 0.85,
   topK: 40,
@@ -33,20 +34,28 @@ export function cleanVoiceText(text: string): string {
     .trim();
 }
 
-/** Keeps an unfinished sentence in memory until punctuation or newline arrives. */
+/** Keeps an unfinished sentence in memory until punctuation, newline, or a long natural clause arrives. */
 export class SentenceSplitter {
+  private static readonly CLAUSE_FLUSH_MIN_CHARS = 55;
   private buffer = '';
 
   push(chunk: string): string[] {
     this.buffer += chunk;
     const ready: string[] = [];
     let start = 0;
-    const boundary = /[.!?。！？\n]+(?=\s|$)/g;
+    const boundary = /([.!?。！？\n]+(?=\s|$))|((?:[,;:](?=\s)|—(?=\s|[A-Za-z])))/g;
     for (const match of this.buffer.matchAll(boundary)) {
+      const isSentenceBoundary = Boolean(match[1]);
       const end = (match.index ?? 0) + match[0].length;
-      const sentence = cleanVoiceText(this.buffer.slice(start, end));
-      if (sentence) ready.push(sentence);
-      start = end;
+      const candidate = cleanVoiceText(this.buffer.slice(start, end));
+      if (!candidate) {
+        if (isSentenceBoundary) start = end;
+        continue;
+      }
+      if (isSentenceBoundary || candidate.length >= SentenceSplitter.CLAUSE_FLUSH_MIN_CHARS) {
+        ready.push(candidate);
+        start = end;
+      }
     }
     this.buffer = this.buffer.slice(start);
     return ready;
@@ -116,12 +125,29 @@ export class GeminiStreamingService {
     timeoutMs?: number;
   }): Promise<string> {
     if (!params.apiKey.trim()) throw new Error('Gemini API key is required.');
-    const model = params.model?.trim() || GEMINI_VOICE_CONFIG.model;
-    const endpointPath = `models/${model}:streamGenerateContent?alt=sse`;
+    const primaryModel = params.model?.trim() || GEMINI_VOICE_CONFIG.model;
+    const priorityIndex = (GEMINI_CHAT_MODEL_PRIORITY as readonly string[]).indexOf(primaryModel);
+    const fallbackModel =
+      priorityIndex >= 0 && GEMINI_CHAT_MODEL_PRIORITY.length > 1
+        ? GEMINI_CHAT_MODEL_PRIORITY[(priorityIndex + 1) % GEMINI_CHAT_MODEL_PRIORITY.length]!
+        : GEMINI_CHAT_MODEL_PRIORITY[0];
+    const candidateModels = [...new Set([primaryModel, fallbackModel])].slice(0, 2);
+
     const contents = normalizeGeminiContents(params.history.map((turn) => ({
       role: turn.role,
       content: turn.text,
     })));
+    const requestBody = JSON.stringify({
+      contents,
+      systemInstruction: { parts: [{ text: GEMINI_VOICE_SYSTEM_INSTRUCTION }] },
+      generationConfig: {
+        temperature: GEMINI_VOICE_CONFIG.temperature,
+        topP: GEMINI_VOICE_CONFIG.topP,
+        topK: GEMINI_VOICE_CONFIG.topK,
+        maxOutputTokens: GEMINI_VOICE_CONFIG.maxOutputTokens,
+      },
+      // No tools are declared: search, code execution, and function calling are disabled.
+    });
 
     const controller = new AbortController();
     const timeoutMs = params.timeoutMs ?? 30_000;
@@ -137,33 +163,45 @@ export class GeminiStreamingService {
     }
 
     try {
-      const response = await fetchGemini(endpointPath, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-goog-api-key': params.apiKey.trim() },
-        body: JSON.stringify({
-          contents,
-          systemInstruction: { parts: [{ text: GEMINI_VOICE_SYSTEM_INSTRUCTION }] },
-          generationConfig: {
-            temperature: GEMINI_VOICE_CONFIG.temperature,
-            topP: GEMINI_VOICE_CONFIG.topP,
-            topK: GEMINI_VOICE_CONFIG.topK,
-            maxOutputTokens: GEMINI_VOICE_CONFIG.maxOutputTokens,
-          },
-          // No tools are declared: search, code execution, and function calling are disabled.
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const detail = await response.text().catch(() => '');
-        if (isLocationUnsupportedError(response.status, detail)) {
-          const locationErr = new Error(formatLocationUnsupportedMessage());
-          (locationErr as any).isFatalAuthOrClientError = true;
-          throw locationErr;
+      let response: Response | null = null;
+      for (let attempt = 0; attempt < candidateModels.length; attempt++) {
+        if (controller.signal.aborted) {
+          const abortErr = new Error('The operation was aborted.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
         }
-        const safeDetail = SensitiveDataRedactor.redactString(detail).slice(0, 240);
-        throw new Error(`Gemini streaming request failed (${response.status}): ${safeDetail}`);
+        const model = candidateModels[attempt]!;
+        const endpointPath = `models/${model}:streamGenerateContent?alt=sse`;
+        const candidateResponse = await fetchGemini(endpointPath, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-goog-api-key': params.apiKey.trim() },
+          body: requestBody,
+          signal: controller.signal,
+        });
+
+        if (!candidateResponse.ok) {
+          const detail = await candidateResponse.text().catch(() => '');
+          if (
+            (candidateResponse.status === 404 || candidateResponse.status === 503) &&
+            attempt + 1 < candidateModels.length &&
+            !controller.signal.aborted
+          ) {
+            continue;
+          }
+          if (isLocationUnsupportedError(candidateResponse.status, detail)) {
+            const locationErr = new Error(formatLocationUnsupportedMessage());
+            (locationErr as any).isFatalAuthOrClientError = true;
+            throw locationErr;
+          }
+          const safeDetail = SensitiveDataRedactor.redactString(detail).slice(0, 240);
+          throw new Error(`Gemini streaming request failed (${candidateResponse.status}): ${safeDetail}`);
+        }
+
+        response = candidateResponse;
+        break;
       }
-      if (!response.body) throw new Error('Gemini did not return a streaming response body.');
+
+      if (!response || !response.body) throw new Error('Gemini did not return a streaming response body.');
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();

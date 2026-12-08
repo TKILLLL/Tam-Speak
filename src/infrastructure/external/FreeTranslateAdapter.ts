@@ -1,3 +1,5 @@
+import { BoundedAsyncCache } from './lruDedupCache';
+
 /**
  * FreeTranslateAdapter
  * Provides 0-token instant translation for single words and sentences in the Scratchpad & Transcript Box.
@@ -5,6 +7,20 @@
  * Secondary Fallback: MyMemory Translation API.
  */
 export class FreeTranslateAdapter {
+  private readonly cache = new BoundedAsyncCache<string>(200);
+
+  private buildCacheKey(text: string, fromLang: string, toLang: string): string {
+    const src = fromLang.trim().toLowerCase() || 'en';
+    const dst = toLang.trim().toLowerCase() || 'vi';
+    return `${src}::${dst}::${text}`;
+  }
+
+  public hasCached(text: string, fromLang = 'en', toLang = 'vi'): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    return this.cache.has(this.buildCacheKey(trimmed, fromLang, toLang));
+  }
+
   public async translateText(
     text: string,
     fromLang = 'en',
@@ -13,27 +29,34 @@ export class FreeTranslateAdapter {
     const trimmed = text.trim();
     if (!trimmed) return '';
 
-    try {
-      // 1. Primary: Google Translate GTX endpoint
-      const translated = await this.translateViaGTX(trimmed, fromLang, toLang);
-      if (translated) {
-        return translated;
-      }
-    } catch {
-      // Fall through to MyMemory
-    }
+    const normalizedFrom = fromLang.trim().toLowerCase() || 'en';
+    const normalizedTo = toLang.trim().toLowerCase() || 'vi';
+    if (normalizedFrom === normalizedTo) return trimmed;
 
-    try {
-      // 2. Secondary Fallback: MyMemory API
-      const fallbackResult = await this.translateViaMyMemory(trimmed, fromLang, toLang);
-      if (fallbackResult) {
-        return fallbackResult;
+    const cacheKey = this.buildCacheKey(trimmed, normalizedFrom, normalizedTo);
+    return this.cache.getOrFetch(cacheKey, async () => {
+      try {
+        // 1. Primary: Google Translate GTX endpoint
+        const translated = await this.translateViaGTX(trimmed, normalizedFrom, normalizedTo);
+        if (translated) {
+          return { value: translated, cacheable: true };
+        }
+      } catch {
+        // Fall through to MyMemory
       }
-    } catch {
-      // Fallback failed
-    }
 
-    return trimmed;
+      try {
+        // 2. Secondary Fallback: MyMemory API
+        const fallbackResult = await this.translateViaMyMemory(trimmed, normalizedFrom, normalizedTo);
+        if (fallbackResult) {
+          return { value: fallbackResult, cacheable: true };
+        }
+      } catch {
+        // Fallback failed
+      }
+
+      return { value: trimmed, cacheable: false };
+    });
   }
 
   private async translateViaGTX(text: string, fromLang: string, toLang: string): Promise<string | null> {

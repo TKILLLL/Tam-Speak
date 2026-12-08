@@ -1,5 +1,6 @@
 import { DictionaryEntry } from '../../domain/interfaces/IDictionaryGateway';
 import { IPAPhonetic } from '../../domain/value-objects/IPAPhonetic';
+import { BoundedAsyncCache } from './lruDedupCache';
 
 interface RawDictionaryResponseEntry {
   word: string;
@@ -28,105 +29,104 @@ interface RawDictionaryResponseEntry {
  */
 export class FreeDictionaryAdapter {
   private static readonly BASE_URL = 'https://api.dictionaryapi.dev/api/v2/entries/en';
-  private static readonly memoryCache = new Map<string, DictionaryEntry | null>();
+  private readonly cache = new BoundedAsyncCache<DictionaryEntry | null>(200);
+
+  public hasCached(word: string): boolean {
+    const cleanedWord = word.trim().toLowerCase();
+    return Boolean(cleanedWord && this.cache.has(cleanedWord));
+  }
 
   public async fetchWordDetails(word: string): Promise<DictionaryEntry | null> {
     const cleanedWord = word.trim().toLowerCase();
     if (!cleanedWord) return null;
 
-    // Check fast in-memory cache (0ms return)
-    if (FreeDictionaryAdapter.memoryCache.has(cleanedWord)) {
-      return FreeDictionaryAdapter.memoryCache.get(cleanedWord) || null;
-    }
+    return this.cache.getOrFetch(cleanedWord, async () => {
+      const url = `${FreeDictionaryAdapter.BASE_URL}/${encodeURIComponent(cleanedWord)}`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
 
-    const url = `${FreeDictionaryAdapter.BASE_URL}/${encodeURIComponent(cleanedWord)}`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await fetch(url, {
+          signal: controller.signal,
+        });
+        if (response.status === 404) {
+          return { value: null, cacheable: true };
+        }
+        if (!response.ok) {
+          return { value: null, cacheable: false };
+        }
 
-    try {
-      const response = await fetch(url, {
-        signal: controller.signal,
-      });
-      if (response.status === 404) {
-        FreeDictionaryAdapter.memoryCache.set(cleanedWord, null);
-        return null;
-      }
-      if (!response.ok) {
-        throw new Error(`Free Dictionary API returned status ${response.status}`);
-      }
+        const json = (await response.json()) as RawDictionaryResponseEntry[];
+        if (!Array.isArray(json) || json.length === 0) {
+          return { value: null, cacheable: true };
+        }
 
-      const json = (await response.json()) as RawDictionaryResponseEntry[];
-      if (!Array.isArray(json) || json.length === 0) {
-        FreeDictionaryAdapter.memoryCache.set(cleanedWord, null);
-        return null;
-      }
+        const entry = json[0]!;
 
-      const entry = json[0]!;
+        // Find first valid IPA string and audio URL
+        let ipaString = entry.phonetic;
+        let audioUrl: string | undefined;
 
-      // Find first valid IPA string
-      let ipaString = entry.phonetic;
-      let audioUrl: string | undefined;
-
-      if (entry.phonetics && entry.phonetics.length > 0) {
-        for (const p of entry.phonetics) {
-          if (!ipaString && p.text) {
-            ipaString = p.text;
-          }
-          if (!audioUrl && p.audio && p.audio.trim().length > 0) {
-            const trimmedAudio = p.audio.trim();
-            audioUrl = trimmedAudio.startsWith('//') ? `https:${trimmedAudio}` : trimmedAudio;
+        if (Array.isArray(entry.phonetics)) {
+          for (const p of entry.phonetics) {
+            if (!ipaString && p?.text) {
+              ipaString = p.text;
+            }
+            if (!audioUrl && p?.audio && p.audio.trim().length > 0) {
+              const trimmedAudio = p.audio.trim();
+              audioUrl = trimmedAudio.startsWith('//') ? `https:${trimmedAudio}` : trimmedAudio;
+            }
           }
         }
-      }
 
-      let ipaVo: IPAPhonetic | null = null;
-      if (ipaString) {
-        try {
-          ipaVo = IPAPhonetic.create(ipaString);
-        } catch {
-          // If raw IPA contains unsupported characters, gracefully handle without breaking
-          ipaVo = null;
+        let ipaVo: IPAPhonetic | null = null;
+        if (ipaString) {
+          try {
+            ipaVo = IPAPhonetic.create(ipaString);
+          } catch {
+            // If raw IPA contains unsupported characters, gracefully handle without breaking
+            ipaVo = null;
+          }
         }
-      }
 
-      const meanings = (entry.meanings || []).map((m) => {
-        const firstDef = m.definitions?.[0];
-        const allSynonyms = Array.from(
-          new Set([...(m.synonyms || []), ...(firstDef?.synonyms || [])])
-        );
-        const allAntonyms = Array.from(
-          new Set([...(m.antonyms || []), ...(firstDef?.antonyms || [])])
-        );
+        const meanings = (Array.isArray(entry.meanings) ? entry.meanings : []).map((m) => {
+          const firstDef = Array.isArray(m.definitions) ? m.definitions[0] : undefined;
+          const allSynonyms = Array.from(
+            new Set([
+              ...(Array.isArray(m.synonyms) ? m.synonyms : []),
+              ...(Array.isArray(firstDef?.synonyms) ? firstDef.synonyms : []),
+            ])
+          );
+          const allAntonyms = Array.from(
+            new Set([
+              ...(Array.isArray(m.antonyms) ? m.antonyms : []),
+              ...(Array.isArray(firstDef?.antonyms) ? firstDef.antonyms : []),
+            ])
+          );
 
-        return {
-          partOfSpeech: m.partOfSpeech,
-          definition: firstDef?.definition || 'No definition available.',
-          example: firstDef?.example,
-          synonyms: allSynonyms,
-          antonyms: allAntonyms,
+          return {
+            partOfSpeech: typeof m.partOfSpeech === 'string' && m.partOfSpeech ? m.partOfSpeech : 'word',
+            definition: firstDef?.definition || 'No definition available.',
+            example: firstDef?.example,
+            synonyms: allSynonyms,
+            antonyms: allAntonyms,
+          };
+        });
+
+        const result: DictionaryEntry = {
+          word: typeof entry.word === 'string' && entry.word.trim().length > 0 ? entry.word : cleanedWord,
+          ipa: ipaVo,
+          audioSampleUrl: audioUrl,
+          meanings,
         };
-      });
 
-      const result: DictionaryEntry = {
-        word: entry.word,
-        ipa: ipaVo,
-        audioSampleUrl: audioUrl,
-        meanings,
-      };
-
-      // Store in LRU in-memory cache (limit size to 200)
-      if (FreeDictionaryAdapter.memoryCache.size > 200) {
-        const firstKey = FreeDictionaryAdapter.memoryCache.keys().next().value;
-        if (firstKey) FreeDictionaryAdapter.memoryCache.delete(firstKey);
+        return { value: result, cacheable: true };
+      } catch {
+        // Do not cache transient network failures or timeouts
+        return { value: null, cacheable: false };
+      } finally {
+        clearTimeout(timeoutId);
       }
-      FreeDictionaryAdapter.memoryCache.set(cleanedWord, result);
-
-      return result;
-    } catch {
-      // In case of network errors or offline state, return null so application remains resilient
-      return null;
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    });
   }
 }

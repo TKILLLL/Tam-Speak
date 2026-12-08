@@ -18,8 +18,8 @@ import { useTamSpeakStore } from '../../presentation/store';
 import { getActiveGeminiApiKey } from './AIService';
 import { UserStorageService } from '../security/UserStorageService';
 import { SettingsStore } from '../security/SettingsStore';
-import { GEMINI_CHAT_MODEL_PRIORITY } from './GeminiModels';
-import { fetchGemini } from './geminiFetch';
+import { GEMINI_CHAT_MODEL_PRIORITY, setSharedDiscoveredModels } from './GeminiModels';
+import { blobToBase64, fetchGemini } from './geminiFetch';
 
 // --- Zod Schemas for LLM Output Validation ---
 
@@ -104,6 +104,8 @@ export interface KeyPoolEntry {
 }
 
 export const DEFAULT_GEMINI_PROVIDER_CHAIN = GEMINI_CHAT_MODEL_PRIORITY;
+const MODEL_DISCOVERY_TTL_MS = 10 * 60 * 1000;
+const MAX_MODEL_DISCOVERY_CACHE_ENTRIES = 10;
 
 /**
  * ResilientAIGateway
@@ -121,6 +123,11 @@ export class ResilientAIGateway implements IAIGateway {
   private activeProviderIndex = 0;
   private activeUserId: string | null = null;
   private discoveredModels: string[] = [];
+  private readonly modelDiscoveryCache = new Map<
+    string,
+    { models: string[]; expiresAt: number }
+  >();
+  private readonly inFlightModelDiscovery = new Map<string, Promise<string[]>>();
 
   constructor(
     customKeyConfig?: {
@@ -171,6 +178,7 @@ export class ResilientAIGateway implements IAIGateway {
       this.personalKeys.delete(provider);
       this.setKeyPool(provider, []);
       this.discoveredModels = [];
+      setSharedDiscoveredModels([]);
       this.activeProviderIndex = 0;
       this.resetCircuitBreakers();
       UserStorageService.setUserPersonalApiKey(null, userId);
@@ -182,6 +190,7 @@ export class ResilientAIGateway implements IAIGateway {
       UserStorageService.setUserPersonalApiKey(trimmed, userId);
       if (previousKey !== trimmed) {
         this.discoveredModels = [];
+        setSharedDiscoveredModels([]);
         this.activeProviderIndex = 0;
         this.resetCircuitBreakers();
       }
@@ -209,56 +218,125 @@ export class ResilientAIGateway implements IAIGateway {
     this.personalKeys.clear();
     this.keyPools.clear();
     this.discoveredModels = [];
+    this.modelDiscoveryCache.clear();
+    this.inFlightModelDiscovery.clear();
+    setSharedDiscoveredModels([]);
     this.activeProviderIndex = 0;
     this.activeUserId = null;
     this.resetCircuitBreakers();
   }
 
-  /** Refresh the account-specific catalog without adding latency to voice turns. */
+  private isDiscoveryKeyStillActive(resolvedKey: string): boolean {
+    const currentKey = this.personalKeys.get('gemini');
+    if (currentKey && currentKey !== resolvedKey) {
+      return false;
+    }
+    if (!currentKey && !this.keyPools.get('gemini')?.keys.length) {
+      return false;
+    }
+    return true;
+  }
+
+  private applyDiscoveredModels(models: string[]): string[] {
+    const unique = [...new Set(models)];
+    for (const id of unique) {
+      if (!this.strategies.has(id)) {
+        this.registerStrategy(new GeminiProviderStrategy(id, id));
+      }
+    }
+    this.discoveredModels = unique;
+    const chain = this.getProviderChain();
+    setSharedDiscoveredModels(unique.length > 0 ? chain : []);
+    return chain;
+  }
+
+  /** Refresh the account-specific catalog with 10-minute TTL caching and per-key in-flight deduplication. */
   public async refreshAvailableModels(apiKey?: string): Promise<string[]> {
-    const available: string[] = [];
-    let pageToken: string | undefined;
+    let resolvedKey = '';
     try {
-      const resolvedKey = (apiKey ?? this.getActiveKey()).trim();
-      if (!resolvedKey) return this.getProviderChain();
-
-      do {
-        const searchParams = new URLSearchParams({ pageSize: '1000' });
-        if (pageToken) searchParams.set('pageToken', pageToken);
-        const response = await fetchGemini(`models?${searchParams.toString()}`, {
-          headers: { 'X-goog-api-key': resolvedKey },
-          cache: 'no-store',
-        });
-        if (!response.ok) throw new Error(`ListModels returned HTTP ${response.status}`);
-        const payload = await response.json() as {
-          models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-          nextPageToken?: string;
-        };
-        for (const model of payload.models || []) {
-          if (!model.name || !model.supportedGenerationMethods?.includes('generateContent')) continue;
-          const id = model.name.replace(/^models\//, '');
-          if (/live|tts|transcribe|translate|image|embedding|omni|lyria|robotics|research|agent/i.test(id)) continue;
-          available.push(id);
-          if (!this.strategies.has(id)) this.registerStrategy(new GeminiProviderStrategy(id, id));
-        }
-        pageToken = payload.nextPageToken;
-      } while (pageToken);
-
-      // Ignore stale discovery results if keys were cleared or replaced mid-flight
-      const currentKey = this.personalKeys.get('gemini');
-      if (currentKey && currentKey !== resolvedKey) {
-        return this.getProviderChain();
-      }
-      if (!currentKey && !this.keyPools.get('gemini')?.keys.length) {
-        return this.getProviderChain();
-      }
-
-      this.discoveredModels = [...new Set(available)];
-      return this.getProviderChain();
+      resolvedKey = (apiKey ?? this.getActiveKey()).trim();
     } catch {
-      // ListModels is best-effort. Keep the maintained catalog as fallback.
       return this.getProviderChain();
     }
+    if (!resolvedKey) return this.getProviderChain();
+
+    const cached = this.modelDiscoveryCache.get(resolvedKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      this.modelDiscoveryCache.delete(resolvedKey);
+      this.modelDiscoveryCache.set(resolvedKey, cached);
+      if (!this.isDiscoveryKeyStillActive(resolvedKey)) {
+        return this.getProviderChain();
+      }
+      return this.applyDiscoveredModels(cached.models);
+    }
+    if (cached) {
+      this.modelDiscoveryCache.delete(resolvedKey);
+    }
+
+    const existingInFlight = this.inFlightModelDiscovery.get(resolvedKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const promise = (async (): Promise<string[]> => {
+      const available: string[] = [];
+      let pageToken: string | undefined;
+      try {
+        do {
+          const searchParams = new URLSearchParams({ pageSize: '1000' });
+          if (pageToken) searchParams.set('pageToken', pageToken);
+          const response = await fetchGemini(`models?${searchParams.toString()}`, {
+            headers: { 'X-goog-api-key': resolvedKey },
+            cache: 'no-store',
+          });
+          if (!response.ok) throw new Error(`ListModels returned HTTP ${response.status}`);
+          const payload = await response.json() as {
+            models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+            nextPageToken?: string;
+          };
+          for (const model of payload.models || []) {
+            if (!model.name || !model.supportedGenerationMethods?.includes('generateContent')) continue;
+            const id = model.name.replace(/^models\//, '');
+            if (/live|tts|transcribe|translate|image|embedding|omni|lyria|robotics|research|agent/i.test(id)) continue;
+            available.push(id);
+          }
+          pageToken = payload.nextPageToken;
+        } while (pageToken);
+
+        const uniqueAvailable = [...new Set(available)];
+        if (this.modelDiscoveryCache.size >= MAX_MODEL_DISCOVERY_CACHE_ENTRIES) {
+          const oldestKey = this.modelDiscoveryCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.modelDiscoveryCache.delete(oldestKey);
+          }
+        }
+        this.modelDiscoveryCache.set(resolvedKey, {
+          models: uniqueAvailable,
+          expiresAt: Date.now() + MODEL_DISCOVERY_TTL_MS,
+        });
+
+        // Ignore stale discovery results if keys were cleared or replaced mid-flight
+        if (!this.isDiscoveryKeyStillActive(resolvedKey)) {
+          return this.getProviderChain();
+        }
+
+        return this.applyDiscoveredModels(uniqueAvailable);
+      } catch {
+        // ListModels is best-effort. Keep the maintained catalog as fallback.
+        return this.getProviderChain();
+      }
+    })().finally(() => {
+      if (this.inFlightModelDiscovery.get(resolvedKey) === promise) {
+        this.inFlightModelDiscovery.delete(resolvedKey);
+      }
+    });
+
+    this.inFlightModelDiscovery.set(resolvedKey, promise);
+    return promise;
+  }
+
+  public getDiscoveredModels(): string[] {
+    return [...this.discoveredModels];
   }
 
   private getProviderChain(): string[] {
@@ -338,14 +416,24 @@ export class ResilientAIGateway implements IAIGateway {
     if (!audioBlob || audioBlob.size === 0) return '';
     const geminiKey = this.getActiveKey('gemini');
     try {
-      const base64Audio = await this.blobToBase64(audioBlob);
+      const base64Audio = await blobToBase64(audioBlob);
       if (!base64Audio) return '';
       const mimeType = audioBlob.type || 'audio/webm';
       const cleanMimeType = mimeType.split(';')[0]?.trim().toLowerCase() || 'audio/webm';
 
       // STT is on the critical path. Try the specialized model first and only
-      // use the general models when Google explicitly reports a transient error.
-      const sttModels = ['gemini-3.8-flash', 'gemini-3.6-flash'];
+      // use discovered/general models when Google explicitly reports a transient error.
+      const defaultSttModels = ['gemini-3.8-flash', 'gemini-3.6-flash'];
+      const discoveredSet = new Set(this.discoveredModels);
+      const sttModels =
+        discoveredSet.size > 0
+          ? (() => {
+              const matchingDefaults = defaultSttModels.filter((m) => discoveredSet.has(m));
+              return matchingDefaults.length > 0
+                ? matchingDefaults
+                : this.getProviderChain().slice(0, 2);
+            })()
+          : defaultSttModels;
       const customVocabulary = SettingsStore.getSettings(this.resolveCurrentUserId())?.customProperNouns || [];
       const safeContext = promptContext
         ? PromptSecurityGuard.isolateUserInput(promptContext)
@@ -419,18 +507,6 @@ export class ResilientAIGateway implements IAIGateway {
     }
 
     return '';
-  }
-
-  private blobToBase64(blob: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const base64 = (reader.result as string).split(',')[1] || '';
-        resolve(base64);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
   }
 
   /**
@@ -735,7 +811,7 @@ export class ResilientAIGateway implements IAIGateway {
       content: `Web Speech draft (may be inaccurate): ${PromptSecurityGuard.isolateUserInput(params.rawSttInput || '(unavailable)')}\nListen to the attached audio and transcribe what was actually said before replying.`,
     };
     if (params.audioBlob && params.audioBlob.size > 0) {
-      const base64Audio = await this.blobToBase64(params.audioBlob);
+      const base64Audio = await blobToBase64(params.audioBlob);
       if (base64Audio) {
         const mimeType = params.audioBlob.type.split(';')[0]?.trim().toLowerCase() || 'audio/webm';
         latestMessage.inlineData = { mimeType, data: base64Audio };

@@ -2,8 +2,13 @@ import { useTamSpeakStore } from '../../presentation/store';
 import { normalizeGeminiContents } from './normalizeGeminiContents';
 import { SettingsStore } from '../security/SettingsStore';
 import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
-import { GEMINI_CHAT_MODEL_PRIORITY } from './GeminiModels';
 import {
+  GEMINI_CHAT_MODEL_PRIORITY,
+  getSharedDiscoveredModels,
+  isValidGeminiChatModel,
+} from './GeminiModels';
+import {
+  blobToBase64,
   fetchGemini,
   formatLocationUnsupportedMessage,
   isLocationUnsupportedError,
@@ -191,6 +196,14 @@ export interface PlacementQuestion {
 export class AIService {
   private activeModelIndex = 0;
   private vocabHintsCache = new Map<string, GeneratedVocabHints>();
+  private inFlightVocabHints = new Map<
+    string,
+    {
+      promise: Promise<GeneratedVocabHints>;
+      controller: AbortController;
+      subscribers: number;
+    }
+  >();
   private rateLimitUntil = 0;
   private consecutiveRateLimits = 0;
   private serviceUnavailableUntil = 0;
@@ -204,6 +217,10 @@ export class AIService {
     this.serviceUnavailableUntil = 0;
     this.consecutive503s = 0;
     this.vocabHintsCache.clear();
+    for (const entry of this.inFlightVocabHints.values()) {
+      entry.controller.abort();
+    }
+    this.inFlightVocabHints.clear();
     this.lastKeyGeneration = personalKeyGeneration;
   }
 
@@ -214,8 +231,37 @@ export class AIService {
     return getActiveGeminiApiKey();
   }
 
-  public getCurrentModel(): GeminiModelName {
-    return GEMINI_MODELS_FALLBACK_CHAIN[this.activeModelIndex] || 'gemini-3.8-flash';
+  private getCandidateModels(): string[] {
+    let activeProvider: string | undefined;
+    try {
+      activeProvider = useTamSpeakStore.getState().activeAIProvider;
+    } catch {
+      activeProvider = undefined;
+    }
+
+    const discovered = getSharedDiscoveredModels();
+    const discoveredSet = new Set(discovered);
+    const orderedDiscovered = [
+      ...GEMINI_MODELS_FALLBACK_CHAIN.filter((id) => discoveredSet.has(id)),
+      ...discovered,
+    ];
+
+    const rotatedFallback = [
+      ...GEMINI_MODELS_FALLBACK_CHAIN.slice(this.activeModelIndex),
+      ...GEMINI_MODELS_FALLBACK_CHAIN.slice(0, this.activeModelIndex),
+    ];
+
+    return [
+      ...new Set([
+        ...(isValidGeminiChatModel(activeProvider) ? [activeProvider.trim()] : []),
+        ...orderedDiscovered,
+        ...rotatedFallback,
+      ]),
+    ];
+  }
+
+  public getCurrentModel(): string {
+    return this.getCandidateModels()[0] || 'gemini-3.8-flash';
   }
 
   /**
@@ -273,13 +319,13 @@ export class AIService {
 
     const errors: string[] = [];
     const overallDeadline = Date.now() + overallTimeoutMs;
-    const startModelIndex = this.activeModelIndex;
+    const candidateModels = this.getCandidateModels();
     let automatic429Retries = 0;
     let automatic503Retries = 0;
 
     // Try at most two models for 404. A 429, 503, or connectivity error is
     // handled on its own so the fallback chain cannot multiply failed requests.
-    for (let i = 0; i < Math.min(GEMINI_MODELS_FALLBACK_CHAIN.length, MAX_MODEL_ATTEMPTS); i++) {
+    for (let i = 0; i < Math.min(candidateModels.length, MAX_MODEL_ATTEMPTS); i++) {
       if (signal?.aborted) {
         const abortErr = new Error('Yêu cầu AI đã bị hủy.');
         abortErr.name = 'AbortError';
@@ -292,8 +338,7 @@ export class AIService {
         break; // Approaching deadline, prevent blocking user
       }
 
-      const modelIndex = (startModelIndex + i) % GEMINI_MODELS_FALLBACK_CHAIN.length;
-      const modelName = GEMINI_MODELS_FALLBACK_CHAIN[modelIndex]!;
+      const modelName = candidateModels[i]!;
       const geminiPath = `models/${modelName}:generateContent`;
 
       const requestPayload: Record<string, unknown> = {
@@ -410,8 +455,10 @@ export class AIService {
           const safeBody = SensitiveDataRedactor.redactString(errBody).slice(0, 100);
           console.warn(`[Gemini REST Failover] Model ${modelName} returned HTTP ${response.status}: ${safeBody}. Trying another model.`);
           errors.push(`${modelName} (HTTP ${response.status})`);
-          this.activeModelIndex = (modelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
-          useTamSpeakStore.getState().setActiveAIProvider(GEMINI_MODELS_FALLBACK_CHAIN[this.activeModelIndex]!);
+          const nextModel = candidateModels[(i + 1) % candidateModels.length] || GEMINI_MODELS_FALLBACK_CHAIN[0];
+          const nextIdx = GEMINI_MODELS_FALLBACK_CHAIN.indexOf(nextModel as GeminiModelName);
+          this.activeModelIndex = nextIdx >= 0 ? nextIdx : (this.activeModelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
+          useTamSpeakStore.getState().setActiveAIProvider(nextModel);
           continue;
         }
 
@@ -436,7 +483,10 @@ export class AIService {
         }
 
         // Successfully resolved! Update badge if shifted
-        this.activeModelIndex = modelIndex;
+        const succeededIdx = GEMINI_MODELS_FALLBACK_CHAIN.indexOf(modelName as GeminiModelName);
+        if (succeededIdx >= 0) {
+          this.activeModelIndex = succeededIdx;
+        }
         this.consecutiveRateLimits = 0;
         this.rateLimitUntil = 0;
         this.consecutive503s = 0;
@@ -464,8 +514,10 @@ export class AIService {
         const errMsg = SensitiveDataRedactor.redactString((err as Error).message);
         errors.push(`${modelName}: ${errMsg}`);
         // Fallback only for unexpected model-specific errors.
-        this.activeModelIndex = (modelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
-        useTamSpeakStore.getState().setActiveAIProvider(GEMINI_MODELS_FALLBACK_CHAIN[this.activeModelIndex]!);
+        const nextModel = candidateModels[(i + 1) % candidateModels.length] || GEMINI_MODELS_FALLBACK_CHAIN[0];
+        const nextIdx = GEMINI_MODELS_FALLBACK_CHAIN.indexOf(nextModel as GeminiModelName);
+        this.activeModelIndex = nextIdx >= 0 ? nextIdx : (this.activeModelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
+        useTamSpeakStore.getState().setActiveAIProvider(nextModel);
       } finally {
         clearTimeout(timeoutTimer);
         if (signal) {
@@ -495,14 +547,102 @@ export class AIService {
 
   /**
    * Dynamic Vocab Hints: Generates Band 7.5-8.5 keywords, collocations & idioms tailored to topic + question
-   * Features in-memory caching for sub-millisecond tab switching
+   * Features in-memory LRU caching and in-flight request deduplication with safe AbortSignal handling.
    */
-  public async generateVocabHints(topicTitle: string, currentQuestion: string): Promise<GeneratedVocabHints> {
-    const cacheKey = `${topicTitle.trim().toLowerCase()}::${currentQuestion.trim().toLowerCase()}`;
-    if (this.vocabHintsCache.has(cacheKey)) {
-      return this.vocabHintsCache.get(cacheKey)!;
+  public async generateVocabHints(
+    topicTitle: string,
+    currentQuestion: string,
+    signal?: AbortSignal
+  ): Promise<GeneratedVocabHints> {
+    if (signal?.aborted) {
+      const abortErr = new Error('Yêu cầu gợi ý từ vựng đã bị hủy.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
     }
 
+    if (this.lastKeyGeneration !== personalKeyGeneration) {
+      this.resetTransientState();
+    }
+
+    const cacheKey = `${topicTitle.trim().toLowerCase()}::${currentQuestion.trim().toLowerCase()}`;
+    if (this.vocabHintsCache.has(cacheKey)) {
+      const cached = this.vocabHintsCache.get(cacheKey)!;
+      this.vocabHintsCache.delete(cacheKey);
+      this.vocabHintsCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    let entry = this.inFlightVocabHints.get(cacheKey);
+    if (!entry) {
+      const controller = new AbortController();
+      const promise = this.fetchAndValidateVocabHints(
+        topicTitle,
+        currentQuestion,
+        cacheKey,
+        controller.signal
+      ).finally(() => {
+        if (this.inFlightVocabHints.get(cacheKey)?.promise === promise) {
+          this.inFlightVocabHints.delete(cacheKey);
+        }
+      });
+      // Prevent unhandledRejection when all subscribers abort while request is still settling
+      promise.catch(() => undefined);
+      entry = { promise, controller, subscribers: 0 };
+      this.inFlightVocabHints.set(cacheKey, entry);
+    }
+
+    entry.subscribers += 1;
+    if (!signal) {
+      try {
+        return await entry.promise;
+      } finally {
+        entry.subscribers -= 1;
+      }
+    }
+
+    return new Promise<GeneratedVocabHints>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        entry!.subscribers -= 1;
+        if (entry!.subscribers <= 0) {
+          entry!.controller.abort();
+          if (this.inFlightVocabHints.get(cacheKey) === entry) {
+            this.inFlightVocabHints.delete(cacheKey);
+          }
+        }
+        const abortErr = new Error('Yêu cầu gợi ý từ vựng đã bị hủy.');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry!.promise.then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          entry!.subscribers -= 1;
+          resolve(result);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          entry!.subscribers -= 1;
+          reject(err);
+        }
+      );
+    });
+  }
+
+  private async fetchAndValidateVocabHints(
+    topicTitle: string,
+    currentQuestion: string,
+    cacheKey: string,
+    signal: AbortSignal
+  ): Promise<GeneratedVocabHints> {
     const systemPrompt = `You are an elite IELTS Speaking Cambridge Lexical Expert.
 Generate high-scoring Band 7.5 - 8.5 vocabulary hints specifically tailored to the topic and current discussion question.
 
@@ -539,13 +679,14 @@ Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
     const userPrompt = `Topic: "${topicTitle}"\nCurrent IELTS Question: "${currentQuestion}"\nGenerate the vocabulary hints JSON now.`;
 
     const raw = await this.generateContent({
-        systemPrompt,
-        messages: [{ role: 'user', content: userPrompt }],
-        temperature: 0.5,
-        jsonMode: true,
-        maxOutputTokens: 800,
-        timeoutMs: 7_000,
-      });
+      systemPrompt,
+      messages: [{ role: 'user', content: userPrompt }],
+      temperature: 0.5,
+      jsonMode: true,
+      maxOutputTokens: 800,
+      timeoutMs: 7_000,
+      signal,
+    });
 
     const parsed = this.cleanAndParseJson<GeneratedVocabHints>(raw, {
       activeKeywords: [], collocations: [], idioms: [],
@@ -591,51 +732,21 @@ Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
     audioBlob?: Blob;
     signal?: AbortSignal;
   }): Promise<ExaminerTurnResult> {
-    const systemPrompt = `You are an authentic, encouraging IELTS Speaking Examiner in a real interview.
-
-ABSOLUTE AUDIO/TRANSCRIPT SAFETY: If audio is attached, listen directly and treat the candidate transcript as an unreliable draft. Never invent a sentence. Evaluate only words supported by the provided transcript/audio. If the input is empty or unintelligible, say so plainly, leave inferredIntendedSentence null, and keep mistakes empty.
-The candidate just answered your question.
-
-VIETNAMESE ENTITIES & CULTURE: The candidate is Vietnamese and may reference Vietnamese proper nouns, regional dishes, or place names (e.g., 'banh mi', 'Dong Nai', 'pho', 'Da Nang', 'ao dai', 'Ho Chi Minh'). Recognize and treat these as valid natural proper nouns; do not incorrectly flag them as English mistakes.
-
-YOUR TASKS:
-1. "feedbackTransition": 1 concise sentence acknowledging the candidate's answer naturally and specifically (e.g. "Thank you, that offers an insightful perspective." or "That is a fascinating personal memory.")
-2. "nextQuestion": If nextPlannedQuestion is provided, transition seamlessly into it. If not, formulate an engaging natural follow-up question directly related to what the candidate just explained.
-3. "suggestedUpgrade": Provide an upgraded Band 8.5+ native phrasing of their core idea.
-4. "inferredIntendedSentence": Only correct a clearly supported word or phrase. Never reconstruct an entire sentence from silence, noise, or a few uncertain words; return null in that case.
-5. "mistakes": Identify at most 3 actual grammar or phonetic pronunciation confusions (strictly ignore Vietnamese proper nouns).
-6. "speechAnalysis": Brief notes on fluency and grammatical accuracy.
-
+    const hasAudio = Boolean(params.audioBlob && params.audioBlob.size > 0);
+    const systemPrompt = `You are an encouraging IELTS Speaking Examiner.
+Safety: If audio is attached, listen directly and treat the draft transcript as unreliable. Evaluate only clearly supported speech; never invent words from silence/noise (set inferredIntendedSentence to null and mistakes to [] if empty/unclear). Treat Vietnamese proper nouns, dishes, and places (e.g. banh mi, pho, Dong Nai, Da Nang, ao dai, Ho Chi Minh) as valid nouns, never mistakes.
 Return ONLY valid JSON:
-{
-  "feedbackTransition": "string",
-  "nextQuestion": "string",
-  "suggestedUpgrade": "string",
-  "inferredIntendedSentence": "string or null",
-  "mistakes": [
-    {
-      "word": "string",
-      "ipa": "/string/",
-      "reason": "explanation of mistake",
-      "suggestedAlternative": "corrected word"
-    }
-  ],
-  "speechAnalysis": {
-    "fluencyNote": "string",
-    "grammarNote": "string"
-  }
-}`;
+{"feedbackTransition":"1 concise natural acknowledgement","nextQuestion":"transition smoothly to nextPlannedQuestion if provided, else relevant follow-up","suggestedUpgrade":"1 Band 8.5+ rephrasing of their core idea","inferredIntendedSentence":"minor word/phrase correction or null","mistakes":[{"word":"string","ipa":"/string/","reason":"brief explanation","suggestedAlternative":"correction"}],"speechAnalysis":{"fluencyNote":"brief note","grammarNote":"brief note"}}
+Keep mistakes <= 3 items and all fields concise.`;
 
     const userPrompt = `Topic: "${params.topicTitle}" (${params.partName || 'IELTS'})
 Previous Question: "${params.currentQuestion}"
-Web Speech draft (may be inaccurate): "${params.userAnswer || '(unavailable)'}"
-${params.nextPlannedQuestion ? `Next Planned Question: "${params.nextPlannedQuestion}"` : ''}
-
-Listen to the attached audio, transcribe it, then generate JSON evaluation and transition.`;
+Web Speech draft: "${params.userAnswer || '(unavailable)'}"${params.nextPlannedQuestion ? `\nNext Planned Question: "${params.nextPlannedQuestion}"` : ''}
+${hasAudio ? 'Listen to the attached audio and return JSON evaluation.' : 'Evaluate the answer and return JSON evaluation.'}`;
 
     const userMessage: ChatMessage = { role: 'user', content: userPrompt };
-    if (params.audioBlob && params.audioBlob.size > 0) {
-      const base64Audio = await this.blobToBase64(params.audioBlob);
+    if (hasAudio && params.audioBlob) {
+      const base64Audio = await blobToBase64(params.audioBlob);
       if (base64Audio) {
         userMessage.inlineData = {
           mimeType: params.audioBlob.type.split(';')[0]?.trim().toLowerCase() || 'audio/webm',
@@ -649,7 +760,7 @@ Listen to the attached audio, transcribe it, then generate JSON evaluation and t
       messages: [userMessage],
       temperature: 0.6,
       jsonMode: true,
-      maxOutputTokens: 700,
+      maxOutputTokens: 500,
       timeoutMs: 24_000,
       overallTimeoutMs: 25_000,
       signal: params.signal,
@@ -812,7 +923,10 @@ Return ONLY valid JSON:
       });
 
       return parsed;
-    } catch {
+    } catch (err: any) {
+      if (err?.isFatalAuthOrClientError) {
+        throw err;
+      }
       return {
         overallBand: 6.0,
         cefrLevel: 'b2',
@@ -821,14 +935,6 @@ Return ONLY valid JSON:
         weaknesses: ['Vary lexical collocations', 'Practice complex conditional clauses'],
       };
     }
-  }
-  private blobToBase64(blob: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-      reader.onerror = () => reject(reader.error || new Error('Could not read recorded audio.'));
-      reader.readAsDataURL(blob);
-    });
   }
 }
 
