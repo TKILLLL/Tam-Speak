@@ -1,6 +1,11 @@
 import { IAIProviderStrategy, ChatMessagePayload } from './IAIProviderStrategy';
 import { SensitiveDataRedactor } from '../../security/SensitiveDataRedactor';
 import { normalizeGeminiContents } from '../normalizeGeminiContents';
+import {
+  fetchGemini,
+  formatLocationUnsupportedMessage,
+  isLocationUnsupportedError,
+} from '../geminiFetch';
 
 export class GeminiProviderStrategy implements IAIProviderStrategy {
   constructor(
@@ -33,7 +38,7 @@ export class GeminiProviderStrategy implements IAIProviderStrategy {
       throw fatalErr;
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.modelName}:generateContent`;
+    const geminiPath = `models/${this.modelName}:generateContent`;
 
     // Standardize multi-turn conversation format with strict user-first alternation
     const contents = normalizeGeminiContents(messages);
@@ -54,7 +59,7 @@ export class GeminiProviderStrategy implements IAIProviderStrategy {
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const response = await fetch(url, {
+      const response = await fetchGemini(geminiPath, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -78,7 +83,11 @@ export class GeminiProviderStrategy implements IAIProviderStrategy {
         }
 
         if (response.status === 400) {
-          const fatalErr = new Error(`Gemini API Error [HTTP 400] on model ${this.modelName}: ${redactedError}`);
+          const fatalErr = new Error(
+            isLocationUnsupportedError(response.status, errorText)
+              ? formatLocationUnsupportedMessage()
+              : `Gemini API Error [HTTP 400] on model ${this.modelName}: ${redactedError}`
+          );
           (fatalErr as any).isFatalAuthOrClientError = true;
           throw fatalErr;
         }

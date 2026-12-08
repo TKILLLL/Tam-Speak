@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { ResilientAIGateway } from '../infrastructure/ai/ResilientAIGateway';
+import {
+  ResilientAIGateway,
+  fetchGemini,
+  formatLocationUnsupportedMessage,
+  isLocationUnsupportedError,
+  GEMINI_DIRECT_BASE_URL,
+  GEMINI_PROXY_BASE_URL,
+} from '../infrastructure/ai';
 import { AIService, setPersonalApiKey, clearPersonalApiKey } from '../infrastructure/ai/AIService';
 import { normalizeGeminiContents } from '../infrastructure/ai/normalizeGeminiContents';
 import { CircuitBreaker } from '../infrastructure/security/CircuitBreaker';
@@ -79,7 +86,11 @@ async function main() {
     globalThis.fetch = originalFetch;
   }
   const capturedRequest = streamingRequest as { url: string; body: any } | null;
-  assert.equal(capturedRequest?.url, '/api/gemini/models/gemini-test-model:streamGenerateContent?alt=sse');
+  assert.equal(
+    capturedRequest?.url,
+    `${GEMINI_DIRECT_BASE_URL}/models/gemini-test-model:streamGenerateContent?alt=sse`,
+    'GeminiStreamingService must call Google Gemini directly first',
+  );
   assert.deepEqual(
     capturedRequest?.body.contents.map((turn: any) => turn.role),
     ['user', 'model', 'user'],
@@ -135,8 +146,10 @@ async function main() {
   const aiSvc = new AIService();
   setPersonalApiKey('test-key-1');
   const requestedModels: string[] = [];
+  const requestedUrls: string[] = [];
   globalThis.fetch = (async (input) => {
     const url = String(input);
+    requestedUrls.push(url);
     const match = url.match(/models\/([^:]+):generateContent/);
     if (match?.[1]) requestedModels.push(match[1]);
     if (requestedModels.length === 1) {
@@ -152,6 +165,11 @@ async function main() {
       messages: [{ role: 'user', content: 'hi' }],
     });
     assert.equal(reply, 'Fallback succeeded');
+    assert.ok(
+      requestedUrls[0]?.startsWith(`${GEMINI_DIRECT_BASE_URL}/models/`),
+      'AIService must call Google Gemini directly first',
+    );
+    assert.ok(!requestedUrls[0]?.startsWith(GEMINI_PROXY_BASE_URL));
     assert.equal(requestedModels[0], 'gemini-3.5-flash-lite');
     assert.equal(requestedModels[1], 'gemini-3.1-flash-lite', 'must not skip index 1 on 404 failover');
   } finally {
@@ -339,6 +357,114 @@ async function main() {
   assert.equal(breaker.isAvailable(), false);
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(breaker.isAvailable(), true);
+
+  // 7. geminiFetch: direct-first, TypeError-only browser fallback, and HTTP 400 location-unsupported handling
+  assert.equal(isLocationUnsupportedError(400, 'User location is not supported for the API use.'), true);
+  assert.equal(isLocationUnsupportedError(400, 'Invalid JSON payload'), false);
+  assert.equal(isLocationUnsupportedError(403, 'User location is not supported for the API use.'), false);
+
+  const originalWindow = (globalThis as any).window;
+  const hasOwnWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+
+  // 7a. Without window (non-browser), TypeError must NOT fall back to /api/gemini
+  let fetchCalls: string[] = [];
+  globalThis.fetch = (async (input) => {
+    fetchCalls.push(String(input));
+    throw new TypeError('Failed to fetch');
+  }) as typeof fetch;
+  try {
+    await assert.rejects(() => fetchGemini('models/gemini-test:generateContent', { method: 'POST' }), TypeError);
+    assert.deepEqual(fetchCalls, [`${GEMINI_DIRECT_BASE_URL}/models/gemini-test:generateContent`]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 7b. In browser http(s) context, TypeError falls back to /api/gemini/..., but AbortError and HTTP 400 never do
+  try {
+    (globalThis as any).window = { location: { origin: 'https://tamspeak.vercel.app' } };
+
+    fetchCalls = [];
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      fetchCalls.push(url);
+      if (url.startsWith(GEMINI_DIRECT_BASE_URL)) {
+        throw new TypeError('NetworkError when attempting to fetch resource.');
+      }
+      return new Response('proxied ok', { status: 200 });
+    }) as typeof fetch;
+    const proxiedResp = await fetchGemini('/models/gemini-test:generateContent', { method: 'POST' });
+    assert.equal(proxiedResp.status, 200);
+    assert.deepEqual(fetchCalls, [
+      `${GEMINI_DIRECT_BASE_URL}/models/gemini-test:generateContent`,
+      `${GEMINI_PROXY_BASE_URL}/models/gemini-test:generateContent`,
+    ]);
+
+    // AbortError must never fall back to /api/gemini
+    fetchCalls = [];
+    globalThis.fetch = (async (input) => {
+      fetchCalls.push(String(input));
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }) as typeof fetch;
+    await assert.rejects(
+      () => fetchGemini('models/gemini-test:generateContent', { method: 'POST' }),
+      (err: Error) => err.name === 'AbortError',
+    );
+    assert.deepEqual(fetchCalls, [`${GEMINI_DIRECT_BASE_URL}/models/gemini-test:generateContent`]);
+
+    // HTTP 400 must never fall back to /api/gemini
+    fetchCalls = [];
+    globalThis.fetch = (async (input) => {
+      fetchCalls.push(String(input));
+      return new Response('User location is not supported for the API use.', { status: 400 });
+    }) as typeof fetch;
+    const direct400 = await fetchGemini('models/gemini-test:generateContent', { method: 'POST' });
+    assert.equal(direct400.status, 400);
+    assert.deepEqual(fetchCalls, [`${GEMINI_DIRECT_BASE_URL}/models/gemini-test:generateContent`]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (hasOwnWindow) {
+      (globalThis as any).window = originalWindow;
+    } else {
+      delete (globalThis as any).window;
+    }
+  }
+
+  // 7c. HTTP 400 "User location is not supported" returns formatLocationUnsupportedMessage() across services
+  const expectedLocationMsg = formatLocationUnsupportedMessage();
+  const location400Payload = JSON.stringify({
+    error: { code: 400, message: 'User location is not supported for the API use.', status: 'FAILED_PRECONDITION' },
+  });
+
+  setPersonalApiKey('test-key-geo');
+  globalThis.fetch = (async () => new Response(location400Payload, { status: 400 })) as typeof fetch;
+  try {
+    await assert.rejects(
+      () => aiSvc.generateContent({ systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }] }),
+      (err: any) => err?.message === expectedLocationMsg && err?.isFatalAuthOrClientError === true,
+    );
+    await assert.rejects(
+      () => streamingService.streamReply({
+        apiKey: 'test-key-geo',
+        history: [{ role: 'user', text: 'Hi' }],
+        onSentence: () => undefined,
+      }),
+      (err: any) => err?.message === expectedLocationMsg && err?.isFatalAuthOrClientError === true,
+    );
+    await assert.rejects(
+      () => geminiStrategy.generateChatCompletion({
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        apiKey: 'test-key-geo',
+      }),
+      (err: any) => err?.message === expectedLocationMsg && err?.isFatalAuthOrClientError === true,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearPersonalApiKey();
+  }
+
   console.log('[SUCCESS] AI regression tests passed.');
 }
 

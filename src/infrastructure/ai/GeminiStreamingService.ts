@@ -5,6 +5,11 @@
  */
 import { normalizeGeminiContents } from './normalizeGeminiContents';
 import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
+import {
+  fetchGemini,
+  formatLocationUnsupportedMessage,
+  isLocationUnsupportedError,
+} from './geminiFetch';
 export const GEMINI_VOICE_CONFIG = {
   model: 'gemini-2.0-flash',
   temperature: 0.6,
@@ -112,7 +117,7 @@ export class GeminiStreamingService {
   }): Promise<string> {
     if (!params.apiKey.trim()) throw new Error('Gemini API key is required.');
     const model = params.model?.trim() || GEMINI_VOICE_CONFIG.model;
-    const endpoint = `/api/gemini/models/${model}:streamGenerateContent?alt=sse`;
+    const endpointPath = `models/${model}:streamGenerateContent?alt=sse`;
     const contents = normalizeGeminiContents(params.history.map((turn) => ({
       role: turn.role,
       content: turn.text,
@@ -132,7 +137,7 @@ export class GeminiStreamingService {
     }
 
     try {
-      const response = await fetch(endpoint, {
+      const response = await fetchGemini(endpointPath, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-goog-api-key': params.apiKey.trim() },
         body: JSON.stringify({
@@ -150,6 +155,11 @@ export class GeminiStreamingService {
       });
       if (!response.ok) {
         const detail = await response.text().catch(() => '');
+        if (isLocationUnsupportedError(response.status, detail)) {
+          const locationErr = new Error(formatLocationUnsupportedMessage());
+          (locationErr as any).isFatalAuthOrClientError = true;
+          throw locationErr;
+        }
         const safeDetail = SensitiveDataRedactor.redactString(detail).slice(0, 240);
         throw new Error(`Gemini streaming request failed (${response.status}): ${safeDetail}`);
       }

@@ -19,6 +19,7 @@ import { getActiveGeminiApiKey } from './AIService';
 import { UserStorageService } from '../security/UserStorageService';
 import { SettingsStore } from '../security/SettingsStore';
 import { GEMINI_CHAT_MODEL_PRIORITY } from './GeminiModels';
+import { fetchGemini } from './geminiFetch';
 
 // --- Zod Schemas for LLM Output Validation ---
 
@@ -222,10 +223,9 @@ export class ResilientAIGateway implements IAIGateway {
       if (!resolvedKey) return this.getProviderChain();
 
       do {
-        const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
-        url.searchParams.set('pageSize', '1000');
-        if (pageToken) url.searchParams.set('pageToken', pageToken);
-        const response = await fetch(url, {
+        const searchParams = new URLSearchParams({ pageSize: '1000' });
+        if (pageToken) searchParams.set('pageToken', pageToken);
+        const response = await fetchGemini(`models?${searchParams.toString()}`, {
           headers: { 'X-goog-api-key': resolvedKey },
           cache: 'no-store',
         });
@@ -355,9 +355,7 @@ export class ResilientAIGateway implements IAIGateway {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 4_500);
         try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
-          const resp = await fetch(url, {
+          const resp = await fetchGemini(`models/${model}:generateContent`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

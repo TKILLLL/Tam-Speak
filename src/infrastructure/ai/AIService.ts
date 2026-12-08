@@ -3,6 +3,11 @@ import { normalizeGeminiContents } from './normalizeGeminiContents';
 import { SettingsStore } from '../security/SettingsStore';
 import { SensitiveDataRedactor } from '../security/SensitiveDataRedactor';
 import { GEMINI_CHAT_MODEL_PRIORITY } from './GeminiModels';
+import {
+  fetchGemini,
+  formatLocationUnsupportedMessage,
+  isLocationUnsupportedError,
+} from './geminiFetch';
 
 // Ephemeral in-memory personal BYOK key (RAM-only per authenticated user)
 let inMemoryPersonalApiKey: string | null = null;
@@ -289,7 +294,7 @@ export class AIService {
 
       const modelIndex = (startModelIndex + i) % GEMINI_MODELS_FALLBACK_CHAIN.length;
       const modelName = GEMINI_MODELS_FALLBACK_CHAIN[modelIndex]!;
-      const url = `/api/gemini/models/${modelName}:generateContent`;
+      const geminiPath = `models/${modelName}:generateContent`;
 
       const requestPayload: Record<string, unknown> = {
         contents,
@@ -312,7 +317,7 @@ export class AIService {
       }
 
       try {
-        const response = await fetch(url, {
+        const response = await fetchGemini(geminiPath, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -333,6 +338,11 @@ export class AIService {
 
         if (response.status === 400) {
           const errBody = await response.text().catch(() => '');
+          if (isLocationUnsupportedError(response.status, errBody)) {
+            const fatalErr = new Error(formatLocationUnsupportedMessage());
+            (fatalErr as any).isFatalAuthOrClientError = true;
+            throw fatalErr;
+          }
           const safeBody = SensitiveDataRedactor.redactString(errBody).slice(0, 250);
           const fatalErr = new Error(
             `Cấu trúc yêu cầu không hợp lệ (HTTP 400 trên model ${modelName}): ${safeBody}`
