@@ -1,9 +1,53 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Volume2, Bookmark, X, Loader2 } from 'lucide-react';
 import { container } from '../../../di/DIContainer';
-import { DictionaryEntry } from '../../../domain/interfaces/IDictionaryGateway';
+import { DictionaryEntry, IDictionaryGateway } from '../../../domain/interfaces/IDictionaryGateway';
 import { useTamSpeakStore } from '../../store';
 import { VocabularyItem } from '../../../domain/entities/VocabularyItem';
+
+export interface CachedWordLookupResult {
+  entry: DictionaryEntry | null;
+  translatedText: string;
+}
+
+const WORD_LOOKUP_CACHE_LIMIT = 100;
+const wordLookupCache = new Map<string, CachedWordLookupResult>();
+
+export function clearWordLookupCache(): void {
+  wordLookupCache.clear();
+}
+
+export async function lookupWordWithCache(
+  rawWord: string,
+  gateway: Pick<IDictionaryGateway, 'lookupWord' | 'translateText'> = container.dictionaryGateway
+): Promise<CachedWordLookupResult> {
+  const cleaned = rawWord.trim().replace(/[^a-zA-Z-]/g, '');
+  if (!cleaned) {
+    return { entry: null, translatedText: '' };
+  }
+  const cacheKey = cleaned.toLowerCase();
+  const cached = wordLookupCache.get(cacheKey);
+  if (cached) {
+    // Refresh recency in insertion-ordered Map
+    wordLookupCache.delete(cacheKey);
+    wordLookupCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const [dictData, translation] = await Promise.all([
+    gateway.lookupWord(cleaned),
+    gateway.translateText(cleaned, 'en', 'vi'),
+  ]);
+  const result: CachedWordLookupResult = { entry: dictData, translatedText: translation };
+  if (wordLookupCache.size >= WORD_LOOKUP_CACHE_LIMIT) {
+    const oldestKey = wordLookupCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      wordLookupCache.delete(oldestKey);
+    }
+  }
+  wordLookupCache.set(cacheKey, result);
+  return result;
+}
 
 interface WordLookupTooltipProps {
   selectedText: string;
@@ -11,18 +55,26 @@ interface WordLookupTooltipProps {
   onClose: () => void;
 }
 
-export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
+export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = React.memo(({
   selectedText,
   position,
   onClose,
 }) => {
-  const { user } = useTamSpeakStore();
+  const user = useTamSpeakStore((s) => s.user);
   const [loading, setLoading] = useState(true);
   const [entry, setEntry] = useState<DictionaryEntry | null>(null);
   const [translatedText, setTranslatedText] = useState<string>('');
   const [saved, setSaved] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -42,35 +94,46 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
   }, [onClose]);
 
   useEffect(() => {
-    let isMounted = true;
-    const fetchWordInfo = async () => {
-      setLoading(true);
-      setSaveFeedback(null);
-      setSaved(false);
+    let isActive = true;
+    setSaveFeedback(null);
+    setSaved(false);
+
+    const cleaned = selectedText.trim().replace(/[^a-zA-Z-]/g, '');
+    if (!cleaned) {
+      setEntry(null);
+      setTranslatedText('');
+      setLoading(false);
+      return;
+    }
+
+    const cached = wordLookupCache.get(cleaned.toLowerCase());
+    if (cached) {
+      setEntry(cached.entry);
+      setTranslatedText(cached.translatedText);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    const debounceTimer = setTimeout(async () => {
       try {
-        const cleaned = selectedText.trim().replace(/[^a-zA-Z-]/g, '');
-        if (!cleaned) return;
-
-        // Parallel 0-token lookups: Free Dictionary + GTX Translate
-        const [dictData, translation] = await Promise.all([
-          container.dictionaryGateway.lookupWord(cleaned),
-          container.dictionaryGateway.translateText(cleaned, 'en', 'vi'),
-        ]);
-
-        if (isMounted) {
-          setEntry(dictData);
-          setTranslatedText(translation);
+        const result = await lookupWordWithCache(cleaned);
+        if (isActive && isMountedRef.current) {
+          setEntry(result.entry);
+          setTranslatedText(result.translatedText);
         }
       } catch {
         // Safe ignore
       } finally {
-        if (isMounted) setLoading(false);
+        if (isActive && isMountedRef.current) {
+          setLoading(false);
+        }
       }
-    };
+    }, 200);
 
-    fetchWordInfo();
     return () => {
-      isMounted = false;
+      isActive = false;
+      clearTimeout(debounceTimer);
     };
   }, [selectedText]);
 
@@ -109,20 +172,26 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
           exampleSentence: firstMeaning?.example || null,
         })
       );
-      setSaved(true);
+      if (isMountedRef.current) {
+        setSaved(true);
+      }
     } catch {
-      setSaveFeedback('Không thể lưu từ vựng. Vui lòng thử lại.');
+      if (isMountedRef.current) {
+        setSaveFeedback('Không thể lưu từ vựng. Vui lòng thử lại.');
+      }
     }
   };
+
+  const maxLeft = typeof window !== 'undefined' ? Math.max(10, window.innerWidth - 298) : 10;
 
   return (
     <div
       ref={tooltipRef}
       style={{
         top: `${Math.max(10, position.top - 120)}px`,
-        left: `${Math.max(10, Math.min(window.innerWidth - 300, position.left - 130))}px`,
+        left: `${Math.max(10, Math.min(maxLeft, position.left - 144))}px`,
       }}
-      className="fixed z-50 w-72 rounded-xl border border-slate-200 bg-white p-3.5 shadow-xl transition-all duration-150 animate-in fade-in zoom-in-95 text-left"
+      className="fixed z-50 w-72 max-w-[calc(100vw-20px)] rounded-xl border border-slate-200 bg-white p-3.5 shadow-xl transition-all duration-150 animate-in fade-in zoom-in-95 text-left"
     >
       <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
         <div className="flex items-center gap-2">
@@ -192,4 +261,4 @@ export const WordLookupTooltip: React.FC<WordLookupTooltipProps> = ({
       )}
     </div>
   );
-};
+});

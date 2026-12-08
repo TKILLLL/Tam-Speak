@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Mic,
   MessageSquare,
@@ -9,10 +9,22 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useTamSpeakStore, ActivePartType } from '../../store';
-import { CustomTopicBuilder } from './CustomTopicBuilder';
 import { container } from '../../../di/DIContainer';
 import { PracticeMode, PracticeSession } from '../../../domain/entities/PracticeSession';
 import { aiService } from '../../../infrastructure/ai/AIService';
+
+const CustomTopicBuilder = lazy(() =>
+  import('./CustomTopicBuilder').then((m) => ({ default: m.CustomTopicBuilder }))
+);
+
+const CustomTopicBuilderSkeleton: React.FC = () => (
+  <div className="flex-1 space-y-3 p-2 animate-pulse">
+    <div className="h-8 rounded-xl bg-slate-100" />
+    <div className="h-10 rounded-xl bg-slate-100" />
+    <div className="h-24 rounded-xl bg-slate-100" />
+    <div className="h-10 rounded-xl bg-slate-100" />
+  </div>
+);
 
 const mapPresetToActivePart = (presetId: string, mode: string): ActivePartType => {
   if (presetId === 'p1' || mode === 'ielts_part1') return 'part1';
@@ -123,33 +135,30 @@ const CURATED_IELTS_TOPICS: string[] = [
   'Traditions, Holidays & Celebrations',
 ];
 
-export const QuickStartTab: React.FC = () => {
-  const {
-    targetLevel,
-    setTargetLevel,
-    feedbackLanguage,
-    setFeedbackLanguage,
-    setActiveTopic,
-    setActiveSession,
-    setLastAIMessage,
-    setCurrentExaminerPrompt,
-    setActivePart,
-    setActiveTopicTitle,
-    setOrbState,
-    user,
-    dialogueTurns,
-    clearDialogueTurns,
-    openTopicChangeWarningModal,
-    addDialogueTurn,
-    addPronunciationMistake,
-    setHasShownRevealWarningInSession,
-    setRightPanelTab,
-    setMockTestProgress,
-    setAiVocabHints,
-    setIsLoadingVocabHints,
-    customRoleplayTopics,
-    removeCustomRoleplayTopic,
-  } = useTamSpeakStore();
+export const QuickStartTab: React.FC = React.memo(() => {
+  const targetLevel = useTamSpeakStore((s) => s.targetLevel);
+  const setTargetLevel = useTamSpeakStore((s) => s.setTargetLevel);
+  const feedbackLanguage = useTamSpeakStore((s) => s.feedbackLanguage);
+  const setFeedbackLanguage = useTamSpeakStore((s) => s.setFeedbackLanguage);
+  const setActiveTopic = useTamSpeakStore((s) => s.setActiveTopic);
+  const setActiveSession = useTamSpeakStore((s) => s.setActiveSession);
+  const setLastAIMessage = useTamSpeakStore((s) => s.setLastAIMessage);
+  const setCurrentExaminerPrompt = useTamSpeakStore((s) => s.setCurrentExaminerPrompt);
+  const setActivePart = useTamSpeakStore((s) => s.setActivePart);
+  const setActiveTopicTitle = useTamSpeakStore((s) => s.setActiveTopicTitle);
+  const setOrbState = useTamSpeakStore((s) => s.setOrbState);
+  const user = useTamSpeakStore((s) => s.user);
+  const clearDialogueTurns = useTamSpeakStore((s) => s.clearDialogueTurns);
+  const openTopicChangeWarningModal = useTamSpeakStore((s) => s.openTopicChangeWarningModal);
+  const addDialogueTurn = useTamSpeakStore((s) => s.addDialogueTurn);
+  const addPronunciationMistake = useTamSpeakStore((s) => s.addPronunciationMistake);
+  const setHasShownRevealWarningInSession = useTamSpeakStore((s) => s.setHasShownRevealWarningInSession);
+  const setRightPanelTab = useTamSpeakStore((s) => s.setRightPanelTab);
+  const setMockTestProgress = useTamSpeakStore((s) => s.setMockTestProgress);
+  const setAiVocabHints = useTamSpeakStore((s) => s.setAiVocabHints);
+  const setIsLoadingVocabHints = useTamSpeakStore((s) => s.setIsLoadingVocabHints);
+  const customRoleplayTopics = useTamSpeakStore((s) => s.customRoleplayTopics);
+  const removeCustomRoleplayTopic = useTamSpeakStore((s) => s.removeCustomRoleplayTopic);
 
   const [activeCategory, setActiveCategory] = useState<'ielts' | 'conversation'>(() => user ? 'ielts' : 'conversation');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(() => user ? 'p1' : 'c1');
@@ -170,10 +179,12 @@ export const QuickStartTab: React.FC = () => {
   // If currently in Custom Topic Builder mode, render that view
   if (isBuildingCustomTopic) {
     return (
-      <CustomTopicBuilder
-        onBack={() => setIsBuildingCustomTopic(false)}
-        onTopicCreated={() => setIsBuildingCustomTopic(false)}
-      />
+      <Suspense fallback={<CustomTopicBuilderSkeleton />}>
+        <CustomTopicBuilder
+          onBack={() => setIsBuildingCustomTopic(false)}
+          onTopicCreated={() => setIsBuildingCustomTopic(false)}
+        />
+      </Suspense>
     );
   }
 
@@ -345,7 +356,7 @@ export const QuickStartTab: React.FC = () => {
   const handleStartPractice = (presetToUse?: PresetCard, topicTitle?: string) => {
     const preset = presetToUse || currentPreset;
 
-    if (dialogueTurns.length > 0) {
+    if (useTamSpeakStore.getState().dialogueTurns.length > 0) {
       openTopicChangeWarningModal(() => void executeStartPractice(preset, topicTitle));
     } else {
       void executeStartPractice(preset, topicTitle);
@@ -357,7 +368,7 @@ export const QuickStartTab: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full overflow-y-auto pr-1 select-none">
+    <div className="flex-1 flex flex-col h-full min-h-0 overflow-y-auto pr-1 select-none">
       {/* Category Toggle: IELTS vs Conversation Practice */}
       {!user && (
         <div className="mb-3 rounded-xl border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] text-teal-800">
@@ -399,7 +410,7 @@ export const QuickStartTab: React.FC = () => {
       </div>}
 
       {/* Sleek Practice Controls Bar (Feedback Language & Target Level) */}
-      {user && <div className="flex items-center justify-between gap-2 px-1 mb-3.5 text-xs">
+      {user && <div className="flex flex-wrap items-center justify-between gap-2 px-1 mb-3.5 text-xs">
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] font-bold text-slate-500">Feedback:</span>
           <div className="flex p-0.5 bg-slate-100 rounded-lg">
@@ -575,4 +586,4 @@ export const QuickStartTab: React.FC = () => {
       )}
     </div>
   );
-};
+});

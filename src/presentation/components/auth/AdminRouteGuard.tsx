@@ -7,7 +7,8 @@ interface AdminRouteGuardProps {
 }
 
 export const AdminRouteGuard: React.FC<AdminRouteGuardProps> = ({ children }) => {
-  const { user, setCurrentView } = useTamSpeakStore();
+  const user = useTamSpeakStore((s) => s.user);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
 
   const userEmail = (user?.email || '').toLowerCase();
   const isAuthorizedAdmin = user?.role === 'admin' && Boolean(userEmail);

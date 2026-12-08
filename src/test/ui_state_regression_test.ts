@@ -39,6 +39,14 @@ const {
   pingGeminiModelsEndpoint,
   formatGeminiTestErrorMessage,
 } = await import('../presentation/components/views/SettingsView');
+const {
+  shouldFallbackToAudioTranscription,
+  resolveTranscriptWithAudioFallback,
+} = await import('../presentation/components/voice-stage/voiceInputHelpers');
+const {
+  lookupWordWithCache,
+  clearWordLookupCache,
+} = await import('../presentation/components/common/WordLookupTooltip');
 
 console.log('--- Running TamSpeak UI & State Regression Tests ---');
 
@@ -320,6 +328,97 @@ console.log('--- Running TamSpeak UI & State Regression Tests ---');
   const invalidKeyMsg = formatGeminiTestErrorMessage(401, 'Invalid key AIzaSySecretKeyValue123456789012345');
   assert.match(invalidKeyMsg, /^Lỗi \(401\): /);
   assert.equal(invalidKeyMsg.includes('AIzaSySecretKeyValue123456789012345'), false);
+}
+
+// 8. Audio transcription fallback triggers ONLY on empty STT with audible recording (Safari/iOS/Firefox fix)
+{
+  const audibleBlob = new Blob(['fake-opus-audio'], { type: 'audio/webm' });
+  const emptyBlob = new Blob([], { type: 'audio/webm' });
+
+  assert.equal(
+    shouldFallbackToAudioTranscription('', { blob: audibleBlob, durationSeconds: 0.6 }, { peakLevel: 0.035 }),
+    true
+  );
+  assert.equal(
+    shouldFallbackToAudioTranscription('hello world', { blob: audibleBlob, durationSeconds: 1.2 }, { peakLevel: 0.1 }),
+    false,
+    'Non-empty browser STT must skip Gemini audio fallback'
+  );
+  assert.equal(
+    shouldFallbackToAudioTranscription('', { blob: audibleBlob, durationSeconds: 0.59 }, { peakLevel: 0.1 }),
+    false,
+    'Recordings shorter than 0.6s must skip audio fallback'
+  );
+  assert.equal(
+    shouldFallbackToAudioTranscription('', { blob: audibleBlob, durationSeconds: 1.5 }, { peakLevel: 0.034 }),
+    false,
+    'Quiet recordings below 0.035 peakLevel must skip audio fallback'
+  );
+  assert.equal(
+    shouldFallbackToAudioTranscription('', { blob: emptyBlob, durationSeconds: 1.5 }, { peakLevel: 0.2 }),
+    false,
+    'Empty blobs must skip audio fallback'
+  );
+
+  const calls: Array<{ size: number; context?: string }> = [];
+  const resolved = await resolveTranscriptWithAudioFallback({
+    spokenTranscript: '',
+    recResult: { blob: audibleBlob, durationSeconds: 1.1 },
+    analyzerStats: { peakLevel: 0.08 },
+    topicContext: 'Part 1: Hometown',
+    transcribeAudio: async (blob, ctx) => {
+      calls.push({ size: blob.size, context: ctx });
+      return '  I live in Ho Chi Minh City.  ';
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.context, 'Part 1: Hometown');
+  assert.equal(resolved, 'I live in Ho Chi Minh City.');
+
+  // Rejection from transcribeAudio is handled gracefully without throwing
+  const fallbackOnError = await resolveTranscriptWithAudioFallback({
+    spokenTranscript: '',
+    recResult: { blob: audibleBlob, durationSeconds: 1.1 },
+    analyzerStats: { peakLevel: 0.08 },
+    topicContext: 'Part 1: Hometown',
+    transcribeAudio: async () => {
+      throw new Error('Network unavailable');
+    },
+  });
+  assert.equal(fallbackOnError, '');
+}
+
+// 9. WordLookupTooltip lookupWordWithCache caches repeated lookups and ignores empty input
+{
+  clearWordLookupCache();
+  let lookupCalls = 0;
+  let translateCalls = 0;
+  const fakeGateway = {
+    lookupWord: async (word: string) => {
+      lookupCalls += 1;
+      return {
+        word,
+        ipa: null,
+        meanings: [{ partOfSpeech: 'noun', definition: 'test def', synonyms: [], antonyms: [] }],
+      };
+    },
+    translateText: async (text: string) => {
+      translateCalls += 1;
+      return `vi:${text}`;
+    },
+  };
+
+  const emptyResult = await lookupWordWithCache('!!!', fakeGateway);
+  assert.equal(emptyResult.entry, null);
+  assert.equal(emptyResult.translatedText, '');
+  assert.equal(lookupCalls, 0);
+
+  const first = await lookupWordWithCache('Resilience', fakeGateway);
+  const second = await lookupWordWithCache('resilience!', fakeGateway);
+  assert.equal(first.translatedText, 'vi:Resilience');
+  assert.equal(second.translatedText, 'vi:Resilience');
+  assert.equal(lookupCalls, 1, 'Cached word must not refetch dictionary API');
+  assert.equal(translateCalls, 1, 'Cached word must not refetch translation API');
 }
 
 console.log('ALL UI & STATE REGRESSION TESTS PASSED!');

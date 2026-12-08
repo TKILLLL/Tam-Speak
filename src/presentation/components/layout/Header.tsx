@@ -12,16 +12,14 @@ import { useTamSpeakStore } from '../../store';
 import { supabase, isSupabaseConfigured } from '../../../infrastructure/database/supabase/supabaseClient';
 import { AuthBoundaryGuard } from '../../../infrastructure/security/AuthBoundaryGuard';
 
-export const Header: React.FC = () => {
-  const {
-    user,
-    setAuthModalOpen,
-    setCurrentView,
-    activeAIProvider,
-    activeAIVoice,
-    isFallbackActive,
-    toggleSidebar,
-  } = useTamSpeakStore();
+export const Header: React.FC = React.memo(() => {
+  const user = useTamSpeakStore((s) => s.user);
+  const setAuthModalOpen = useTamSpeakStore((s) => s.setAuthModalOpen);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
+  const activeAIProvider = useTamSpeakStore((s) => s.activeAIProvider);
+  const activeAIVoice = useTamSpeakStore((s) => s.activeAIVoice);
+  const isFallbackActive = useTamSpeakStore((s) => s.isFallbackActive);
+  const toggleSidebar = useTamSpeakStore((s) => s.toggleSidebar);
 
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -228,4 +226,4 @@ export const Header: React.FC = () => {
       </div>
     </header>
   );
-};
+});

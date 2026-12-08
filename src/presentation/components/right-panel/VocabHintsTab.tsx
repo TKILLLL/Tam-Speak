@@ -4,20 +4,32 @@ import { useTamSpeakStore } from '../../store';
 import { container } from '../../../di/DIContainer';
 import { aiService } from '../../../infrastructure/ai/AIService';
 
-export const VocabHintsTab: React.FC = () => {
-  const {
-    activeTopicTitle,
-    currentExaminerPrompt,
-    lastAIMessage,
-    aiVocabHints,
-    setAiVocabHints,
-    isLoadingVocabHints,
-    setIsLoadingVocabHints,
-  } = useTamSpeakStore();
+export const VocabHintsTab: React.FC = React.memo(() => {
+  const activeTopicTitle = useTamSpeakStore((s) => s.activeTopicTitle);
+  const currentExaminerPrompt = useTamSpeakStore((s) => s.currentExaminerPrompt);
+  const lastAIMessage = useTamSpeakStore((s) => s.lastAIMessage);
+  const aiVocabHints = useTamSpeakStore((s) => s.aiVocabHints);
+  const setAiVocabHints = useTamSpeakStore((s) => s.setAiVocabHints);
+  const isLoadingVocabHints = useTamSpeakStore((s) => s.isLoadingVocabHints);
+  const setIsLoadingVocabHints = useTamSpeakStore((s) => s.setIsLoadingVocabHints);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [hintsError, setHintsError] = useState<string | null>(null);
   const requestId = useRef(0);
+  const isMountedRef = useRef(true);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const hasHints = Boolean(
     aiVocabHints &&
       (aiVocabHints.activeKeywords?.length ||
@@ -25,10 +37,26 @@ export const VocabHintsTab: React.FC = () => {
         aiVocabHints.idioms?.length)
   );
 
-  const handleCopy = (text: string, key: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 2000);
+  const handleCopy = async (text: string, key: string) => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      if (!isMountedRef.current) return;
+      setCopiedKey(key);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (isMountedRef.current) {
+          setCopiedKey(null);
+        }
+      }, 2000);
+    } catch {
+      // Clipboard write may be blocked by browser permissions or insecure context
+    }
   };
 
   const handlePlay = (text: string) => {
@@ -44,28 +72,39 @@ export const VocabHintsTab: React.FC = () => {
       const prompt = (currentExaminerPrompt || lastAIMessage).trim();
       if (!topic || !prompt) {
         setAiVocabHints(null);
-        setHintsError('Hãy chọn chủ đề và câu hỏi trước khi tạo gợi ý.');
+        if (isMountedRef.current) {
+          setHintsError('Hãy chọn chủ đề và câu hỏi trước khi tạo gợi ý.');
+        }
         return;
       }
       const hints = await aiService.generateVocabHints(topic, prompt);
-      if (request === requestId.current) setAiVocabHints(hints);
+      if (isMountedRef.current && request === requestId.current) {
+        setAiVocabHints(hints);
+      }
     } catch (err) {
-      if (request === requestId.current) {
+      if (isMountedRef.current && request === requestId.current) {
         setAiVocabHints(null);
         setHintsError((err as Error).message || 'Không thể tải gợi ý từ vựng. Vui lòng thử lại.');
       }
     } finally {
-      if (request === requestId.current) setIsLoadingVocabHints(false);
+      if (isMountedRef.current && request === requestId.current) {
+        setIsLoadingVocabHints(false);
+      }
     }
   }, [activeTopicTitle, currentExaminerPrompt, lastAIMessage, setAiVocabHints, setIsLoadingVocabHints]);
 
-  // Refresh only when the actual discussion context changes. AIService caches
-  // the same topic/question pair, so this stays responsive without stale hints.
+  // Debounce automatic refresh by 350ms so startup TTS/examiner turn isn't contested
   useEffect(() => {
-    if (activeTopicTitle && (currentExaminerPrompt || lastAIMessage)) {
-      void handleRefreshHints();
+    if (!activeTopicTitle || !(currentExaminerPrompt || lastAIMessage)) {
+      return;
     }
-    return () => { requestId.current += 1; };
+    const timer = setTimeout(() => {
+      void handleRefreshHints();
+    }, 350);
+    return () => {
+      clearTimeout(timer);
+      requestId.current += 1;
+    };
   }, [activeTopicTitle, currentExaminerPrompt, lastAIMessage, handleRefreshHints]);
 
   return (
@@ -306,4 +345,4 @@ export const VocabHintsTab: React.FC = () => {
       )}
     </div>
   );
-};
+});

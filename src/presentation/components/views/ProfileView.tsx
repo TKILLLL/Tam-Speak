@@ -15,7 +15,8 @@ import { SkillLevel } from '../../../domain/entities/User';
 import { UserStorageService } from '../../../infrastructure/security/UserStorageService';
 
 export const ProfileView: React.FC = () => {
-  const { user, setUser } = useTamSpeakStore();
+  const user = useTamSpeakStore((s) => s.user);
+  const setUser = useTamSpeakStore((s) => s.setUser);
 
   const [displayName, setDisplayName] = useState(user?.displayName || 'Learner');
   const [targetGoal, setTargetGoal] = useState<'ielts' | 'toeic' | 'business' | 'daily'>('ielts');
@@ -182,7 +183,7 @@ export const ProfileView: React.FC = () => {
 
         {/* User Card Overview */}
         <div className="p-4 sm:p-5 rounded-2xl sm:rounded-3xl bg-white border border-slate-200 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3 sm:gap-4">
+          <div className="flex items-center gap-3 sm:gap-4 min-w-0">
             <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-slate-900 text-white font-extrabold text-lg sm:text-xl flex items-center justify-center shadow-xs shrink-0">
               {displayName.charAt(0).toUpperCase()}
             </div>
@@ -200,7 +201,7 @@ export const ProfileView: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex sm:flex items-center gap-4 text-xs font-mono pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+          <div className="flex flex-wrap items-center gap-4 text-xs font-mono pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 shrink-0">
             <div className="text-left sm:text-right">
               <span className="text-[10px] text-slate-400 block font-sans">Practice Streak</span>
               <span className="font-bold text-orange-600 flex items-center gap-1 sm:justify-end">

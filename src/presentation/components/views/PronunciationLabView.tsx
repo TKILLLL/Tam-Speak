@@ -15,8 +15,9 @@ import { useTamSpeakStore, MistakeItem } from '../../store';
 import { container } from '../../../di/DIContainer';
 
 export const PronunciationLabView: React.FC = () => {
-  const { pronunciationMistakes, markMistakeMastered, addPronunciationMistake } =
-    useTamSpeakStore();
+  const pronunciationMistakes = useTamSpeakStore((s) => s.pronunciationMistakes);
+  const markMistakeMastered = useTamSpeakStore((s) => s.markMistakeMastered);
+  const addPronunciationMistake = useTamSpeakStore((s) => s.addPronunciationMistake);
 
   const [activeTab, setActiveTab] = useState<'needs_practice' | 'mastered'>('needs_practice');
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -112,6 +113,7 @@ export const PronunciationLabView: React.FC = () => {
     return Math.max(wholeSim, maxTokenSim);
   };
 
+  const isMountedRef = useRef(true);
   const isRecordingRef = useRef(false);
   isRecordingRef.current = isRecording;
   const activeCardRef = useRef<MistakeItem | undefined>(activeCard);
@@ -126,20 +128,31 @@ export const PronunciationLabView: React.FC = () => {
     setUserTranscript('');
     recognitionBufferRef.current = '';
     setIsRecording(true);
+    isRecordingRef.current = true;
 
     container.speechTTSEngine.stop();
 
-    container.speechSTTEngine.start({
-      onUpdate: (finalText, interimText) => {
-        const full = `${finalText} ${interimText}`.trim();
-        recognitionBufferRef.current = full;
-        setUserTranscript(full);
-      },
-      onError: (err) => {
-        console.warn('STT Error in Lab:', err);
-        setIsRecording(false);
-      },
-    });
+    try {
+      container.speechSTTEngine.start({
+        onUpdate: (finalText, interimText) => {
+          if (!isMountedRef.current) return;
+          const full = `${finalText} ${interimText}`.trim();
+          recognitionBufferRef.current = full;
+          setUserTranscript(full);
+        },
+        onError: (err) => {
+          console.warn('STT Error in Lab:', err);
+          if (isMountedRef.current) {
+            isRecordingRef.current = false;
+            setIsRecording(false);
+          }
+        },
+      });
+    } catch (err) {
+      console.warn('STT Start Error in Lab:', err);
+      isRecordingRef.current = false;
+      setIsRecording(false);
+    }
   };
 
   const stopPronounceTest = () => {
@@ -205,6 +218,10 @@ export const PronunciationLabView: React.FC = () => {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && addModalOpenRef.current) {
+        setAddModalOpen(false);
+        return;
+      }
       if (e.code === 'Space' && !e.repeat) {
         if (isTypingOrModalOpen(e.target as HTMLElement | null)) return;
         e.preventDefault();
@@ -232,11 +249,13 @@ export const PronunciationLabView: React.FC = () => {
       }
     };
 
+    isMountedRef.current = true;
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleBlurOrHide);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
+      isMountedRef.current = false;
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlurOrHide);
@@ -408,10 +427,10 @@ export const PronunciationLabView: React.FC = () => {
 
               {/* Main Word & IPA Display */}
               <div className="text-center space-y-2 py-2">
-                <h3 className="text-2xl sm:text-3xl md:text-4xl font-extrabold text-slate-900 tracking-tight">
+                <h3 className="text-2xl sm:text-3xl md:text-4xl font-extrabold text-slate-900 tracking-tight break-words">
                   {activeCard.word}
                 </h3>
-                <div className="flex items-center justify-center gap-3">
+                <div className="flex items-center justify-center gap-3 flex-wrap">
                   <span className="font-mono text-base font-bold text-teal-700 bg-teal-50/80 px-3 py-1 rounded-xl border border-teal-100">
                     {activeCard.ipa}
                   </span>
@@ -535,6 +554,9 @@ export const PronunciationLabView: React.FC = () => {
           <div
             role="dialog"
             aria-modal="true"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setAddModalOpen(false);
+            }}
             className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4"
           >
             <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-xl border border-slate-200 space-y-4">

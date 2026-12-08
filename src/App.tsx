@@ -8,15 +8,13 @@ import { AuthBoundaryGuard } from './infrastructure/security/AuthBoundaryGuard';
 import { setPersonalApiKey } from './infrastructure/ai/AIService';
 
 export const App: React.FC = () => {
-  const {
-    setUser,
-    loadUserDataForUser,
-    setAuthReady,
-    openAuthModal,
-    setAuthRequired,
-    closeAuthModal,
-    setGuestTrialTurns,
-  } = useTamSpeakStore();
+  const setUser = useTamSpeakStore((s) => s.setUser);
+  const loadUserDataForUser = useTamSpeakStore((s) => s.loadUserDataForUser);
+  const setAuthReady = useTamSpeakStore((s) => s.setAuthReady);
+  const openAuthModal = useTamSpeakStore((s) => s.openAuthModal);
+  const setAuthRequired = useTamSpeakStore((s) => s.setAuthRequired);
+  const closeAuthModal = useTamSpeakStore((s) => s.closeAuthModal);
+  const setGuestTrialTurns = useTamSpeakStore((s) => s.setGuestTrialTurns);
   const previousUserIdRef = useRef<string | null>(null);
 
   // Startup: Purge legacy global un-isolated storage keys

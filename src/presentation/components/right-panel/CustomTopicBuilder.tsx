@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Plus, X, Loader2, ShieldCheck } from 'lucide-react';
 import { useTamSpeakStore } from '../../store';
 import { container } from '../../../di/DIContainer';
@@ -12,23 +12,29 @@ interface CustomTopicBuilderProps {
 }
 
 export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, onTopicCreated }) => {
-  const {
-    user,
-    setActiveTopic,
-    setActiveTopicTitle,
-    setActivePart,
-    setActiveSession,
-    setMockTestProgress,
-    setRightPanelTab,
-    clearDialogueTurns,
-    addPronunciationMistake,
-    setHasShownRevealWarningInSession,
-    setOrbState,
-    setLastAIMessage,
-    setCurrentExaminerPrompt,
-    addDialogueTurn,
-    addCustomRoleplayTopic,
-  } = useTamSpeakStore();
+  const user = useTamSpeakStore((s) => s.user);
+  const setActiveTopic = useTamSpeakStore((s) => s.setActiveTopic);
+  const setActiveTopicTitle = useTamSpeakStore((s) => s.setActiveTopicTitle);
+  const setActivePart = useTamSpeakStore((s) => s.setActivePart);
+  const setActiveSession = useTamSpeakStore((s) => s.setActiveSession);
+  const setMockTestProgress = useTamSpeakStore((s) => s.setMockTestProgress);
+  const setRightPanelTab = useTamSpeakStore((s) => s.setRightPanelTab);
+  const clearDialogueTurns = useTamSpeakStore((s) => s.clearDialogueTurns);
+  const addPronunciationMistake = useTamSpeakStore((s) => s.addPronunciationMistake);
+  const setHasShownRevealWarningInSession = useTamSpeakStore((s) => s.setHasShownRevealWarningInSession);
+  const setOrbState = useTamSpeakStore((s) => s.setOrbState);
+  const setLastAIMessage = useTamSpeakStore((s) => s.setLastAIMessage);
+  const setCurrentExaminerPrompt = useTamSpeakStore((s) => s.setCurrentExaminerPrompt);
+  const addDialogueTurn = useTamSpeakStore((s) => s.addDialogueTurn);
+  const addCustomRoleplayTopic = useTamSpeakStore((s) => s.addCustomRoleplayTopic);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -183,9 +189,13 @@ export const CustomTopicBuilder: React.FC<CustomTopicBuilderProps> = ({ onBack, 
         onBack();
       }
     } catch (err) {
-      setErrorMessage((err as Error).message);
+      if (isMountedRef.current) {
+        setErrorMessage((err as Error).message);
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 

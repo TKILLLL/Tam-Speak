@@ -5,16 +5,28 @@ import { container } from '../../../di/DIContainer';
 import { WordLookupTooltip } from '../common/WordLookupTooltip';
 import { SpeechRateControl } from '../common/SpeechRateControl';
 
-export const InteractiveTranscriptBox: React.FC = () => {
-  const {
-    lastAIMessage,
-    currentExaminerPrompt,
-    liveSpeechTranscript,
-    orbState,
-    isLastMessageHidden,
-    toggleHideLastMessage,
-    setOrbState,
-  } = useTamSpeakStore();
+const LiveListeningTranscript: React.FC = React.memo(() => {
+  const liveSpeechTranscript = useTamSpeakStore((s) => s.liveSpeechTranscript);
+  return (
+    <div className="py-1 flex flex-col items-center gap-1.5">
+      <span className="text-[11px] font-semibold text-teal-600 uppercase tracking-wider flex items-center gap-1.5">
+        <span className="w-2 h-2 rounded-full bg-teal-500 animate-ping" />
+        Listening to you...
+      </span>
+      <p className="text-slate-800 text-sm font-medium italic">
+        {liveSpeechTranscript ? `"${liveSpeechTranscript}"` : 'Listening for your voice...'}
+      </p>
+    </div>
+  );
+});
+
+export const InteractiveTranscriptBox: React.FC = React.memo(() => {
+  const lastAIMessage = useTamSpeakStore((s) => s.lastAIMessage);
+  const currentExaminerPrompt = useTamSpeakStore((s) => s.currentExaminerPrompt);
+  const orbState = useTamSpeakStore((s) => s.orbState);
+  const isLastMessageHidden = useTamSpeakStore((s) => s.isLastMessageHidden);
+  const toggleHideLastMessage = useTamSpeakStore((s) => s.toggleHideLastMessage);
+  const setOrbState = useTamSpeakStore((s) => s.setOrbState);
 
   const textToDisplay = lastAIMessage || currentExaminerPrompt;
 
@@ -160,15 +172,7 @@ export const InteractiveTranscriptBox: React.FC = () => {
           className="min-h-[4rem] flex items-center justify-center text-center p-2"
         >
           {orbState === 'listening' ? (
-            <div className="py-1 flex flex-col items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-teal-600 uppercase tracking-wider flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-teal-500 animate-ping" />
-                Listening to you...
-              </span>
-              <p className="text-slate-800 text-sm font-medium italic">
-                {liveSpeechTranscript ? `"${liveSpeechTranscript}"` : 'Listening for your voice...'}
-              </p>
-            </div>
+            <LiveListeningTranscript />
           ) : isLastMessageHidden ? (
             <div className="py-2 text-slate-400 italic text-sm flex items-center gap-2 select-none">
               <Volume2 className="w-4 h-4 text-teal-600 animate-pulse" />
@@ -183,4 +187,4 @@ export const InteractiveTranscriptBox: React.FC = () => {
       </div>
     </div>
   );
-};
+});

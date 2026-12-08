@@ -8,25 +8,25 @@ interface GlowingOrbVisualizerProps {
   audioLevel?: number; // Optional fallback; live updates driven directly by SharedAudioContext at 60fps
 }
 
-export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = ({
+export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = React.memo(({
   orbState,
 }) => {
   const haloRef = useRef<HTMLDivElement>(null);
   const coreRef = useRef<HTMLDivElement>(null);
 
-  // Hardware-accelerated 60fps audio pulse without virtual DOM re-renders
+  // Hardware-accelerated 60fps audio pulse without virtual DOM re-renders or layout/paint filter thrashing
   useEffect(() => {
     if (orbState !== 'listening') return;
 
     const unsubscribe = SharedAudioContext.subscribeLevel((level) => {
       const scale = 1 + level * 0.45;
-      const glow = Math.round(25 + level * 50);
+      const haloOpacity = Math.min(1, 0.55 + level * 0.45);
       if (coreRef.current) {
         coreRef.current.style.transform = `scale3d(${scale}, ${scale}, 1)`;
       }
       if (haloRef.current) {
         haloRef.current.style.transform = `scale3d(${scale * 1.15}, ${scale * 1.15}, 1)`;
-        haloRef.current.style.filter = `blur(${glow}px)`;
+        haloRef.current.style.opacity = String(haloOpacity);
       }
     });
 
@@ -35,7 +35,7 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = ({
       if (coreRef.current) coreRef.current.style.transform = '';
       if (haloRef.current) {
         haloRef.current.style.transform = '';
-        haloRef.current.style.filter = 'blur(25px)';
+        haloRef.current.style.opacity = '';
       }
     };
   }, [orbState]);
@@ -45,7 +45,7 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = ({
       {/* Outer Glow Halo */}
       <div
         ref={haloRef}
-        style={{ willChange: 'transform, filter', filter: 'blur(25px)' }}
+        style={{ willChange: 'transform, opacity', filter: 'blur(25px)' }}
         className="absolute w-48 h-48 rounded-full bg-gradient-to-tr from-teal-500 via-cyan-400 to-sky-300 pointer-events-none transition-transform duration-75"
       >
         <motion.div
@@ -129,4 +129,4 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = ({
       </div>
     </div>
   );
-};
+});

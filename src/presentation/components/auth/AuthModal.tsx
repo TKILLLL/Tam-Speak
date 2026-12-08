@@ -6,14 +6,12 @@ import { container } from '../../../di/DIContainer';
 import { UserStorageService } from '../../../infrastructure/security/UserStorageService';
 
 export const AuthModal: React.FC = () => {
-  const {
-    authModalOpen,
-    authRequired,
-    authModalIsSignUp,
-    closeAuthModal,
-    setAuthRequired,
-    setUser,
-  } = useTamSpeakStore();
+  const authModalOpen = useTamSpeakStore((s) => s.authModalOpen);
+  const authRequired = useTamSpeakStore((s) => s.authRequired);
+  const authModalIsSignUp = useTamSpeakStore((s) => s.authModalIsSignUp);
+  const closeAuthModal = useTamSpeakStore((s) => s.closeAuthModal);
+  const setAuthRequired = useTamSpeakStore((s) => s.setAuthRequired);
+  const setUser = useTamSpeakStore((s) => s.setUser);
   const [isSignUp, setIsSignUp] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');

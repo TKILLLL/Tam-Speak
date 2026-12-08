@@ -7,11 +7,11 @@ import { RightControlPanel } from '../right-panel/RightControlPanel';
 import { AuthModal } from '../auth/AuthModal';
 import { AdminRouteGuard } from '../auth/AdminRouteGuard';
 import { useTamSpeakStore } from '../../store';
-import { SpeakingAIView } from '../views/SpeakingAIView';
 import { ErrorBoundary } from '../common/ErrorBoundary';
 import { SlidersHorizontal, AlertTriangle, AlertCircle, RefreshCw, PanelRightOpen, Loader2 } from 'lucide-react';
 
 // Code Splitting (Lazy-load heavy secondary modules to achieve < 0.5s initial bundle load)
+const SpeakingAIView = lazy(() => import('../views/SpeakingAIView').then((m) => ({ default: m.SpeakingAIView })));
 const SettingsView = lazy(() => import('../views/SettingsView').then((m) => ({ default: m.SettingsView })));
 const RawDataStudioView = lazy(() => import('../views/RawDataStudioView').then((m) => ({ default: m.RawDataStudioView })));
 const ProgressDashboardView = lazy(() => import('../views/ProgressDashboardView').then((m) => ({ default: m.ProgressDashboardView })));
@@ -26,31 +26,28 @@ const ViewLoadingFallback: React.FC = () => (
   </div>
 );
 
-export const MainLayout: React.FC = () => {
-  const {
-    currentView,
-    user,
-    authReady,
-    authRequired,
-    hasCompletedOnboarding,
-    rightPanelCollapsed,
-    setRightPanelCollapsed,
-    dialogueTurns,
-    setRightPanelOpenMobile,
-    penaltyToastMessage,
-    revealWarningModalOpen,
-    pendingRevealTurnId,
-    closeRevealWarningModal,
-    revealTurn,
-    setHasShownRevealWarningInSession,
-    showPenaltyToast,
-    topicChangeWarningModalOpen,
-    closeTopicChangeWarningModal,
-    pendingTopicSwitch,
-    confirmTopicSwitch,
-  } = useTamSpeakStore();
+export const MainLayout: React.FC = React.memo(() => {
+  const currentView = useTamSpeakStore((s) => s.currentView);
+  const hasUser = useTamSpeakStore((s) => Boolean(s.user));
+  const authReady = useTamSpeakStore((s) => s.authReady);
+  const authRequired = useTamSpeakStore((s) => s.authRequired);
+  const hasCompletedOnboarding = useTamSpeakStore((s) => s.hasCompletedOnboarding);
+  const rightPanelCollapsed = useTamSpeakStore((s) => s.rightPanelCollapsed);
+  const setRightPanelCollapsed = useTamSpeakStore((s) => s.setRightPanelCollapsed);
+  const dialogueTurnCount = useTamSpeakStore((s) => s.dialogueTurns.length);
+  const setRightPanelOpenMobile = useTamSpeakStore((s) => s.setRightPanelOpenMobile);
+  const penaltyToastMessage = useTamSpeakStore((s) => s.penaltyToastMessage);
+  const revealWarningModalOpen = useTamSpeakStore((s) => s.revealWarningModalOpen);
+  const closeRevealWarningModal = useTamSpeakStore((s) => s.closeRevealWarningModal);
+  const revealTurn = useTamSpeakStore((s) => s.revealTurn);
+  const setHasShownRevealWarningInSession = useTamSpeakStore((s) => s.setHasShownRevealWarningInSession);
+  const showPenaltyToast = useTamSpeakStore((s) => s.showPenaltyToast);
+  const topicChangeWarningModalOpen = useTamSpeakStore((s) => s.topicChangeWarningModalOpen);
+  const closeTopicChangeWarningModal = useTamSpeakStore((s) => s.closeTopicChangeWarningModal);
+  const confirmTopicSwitch = useTamSpeakStore((s) => s.confirmTopicSwitch);
 
   const handleConfirmReveal = () => {
+    const pendingRevealTurnId = useTamSpeakStore.getState().pendingRevealTurnId;
     if (pendingRevealTurnId) {
       setHasShownRevealWarningInSession(true);
       revealTurn(pendingRevealTurnId);
@@ -60,6 +57,7 @@ export const MainLayout: React.FC = () => {
   };
 
   const handleConfirmTopicChange = () => {
+    const pendingTopicSwitch = useTamSpeakStore.getState().pendingTopicSwitch;
     if (pendingTopicSwitch) {
       pendingTopicSwitch();
     } else {
@@ -76,10 +74,10 @@ export const MainLayout: React.FC = () => {
 
   const renderCurrentView = () => {
     if (!authReady) return <ViewLoadingFallback />;
-    if (authRequired && !user) {
+    if (authRequired && !hasUser) {
       return <div className="flex-1 flex items-center justify-center text-sm text-slate-500">Đăng nhập để tiếp tục sử dụng TamSpeak.</div>;
     }
-    if (user && !hasCompletedOnboarding) {
+    if (hasUser && !hasCompletedOnboarding) {
       return (
         <ErrorBoundary fallbackTitle="Không thể tải hướng dẫn bắt đầu">
           <Suspense fallback={<ViewLoadingFallback />}>
@@ -93,7 +91,9 @@ export const MainLayout: React.FC = () => {
       case 'speaking_ai':
         return (
           <ErrorBoundary fallbackTitle="Lỗi kết xuất Speaking AI (Alex Companion)">
-            <SpeakingAIView />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <SpeakingAIView />
+            </Suspense>
           </ErrorBoundary>
         );
       case 'conversation':
@@ -182,9 +182,9 @@ export const MainLayout: React.FC = () => {
               >
                 <SlidersHorizontal className="w-4 h-4" />
                 <span className="text-xs font-bold">Controls & Q&A</span>
-                {dialogueTurns.length > 0 && (
+                {dialogueTurnCount > 0 && (
                   <span className="w-4 h-4 rounded-full bg-white text-teal-700 text-[10px] font-black flex items-center justify-center">
-                    {dialogueTurns.length}
+                    {dialogueTurnCount}
                   </span>
                 )}
               </button>
@@ -192,7 +192,7 @@ export const MainLayout: React.FC = () => {
           </main>
 
           {/* Right Column: Contextual Floating Panel (Single Responsive Instance) */}
-          {(hasCompletedOnboarding || !user) && isConversationView && (
+          {(hasCompletedOnboarding || !hasUser) && isConversationView && (
             <div
               className={
                 rightPanelCollapsed
@@ -215,9 +215,9 @@ export const MainLayout: React.FC = () => {
             >
               <PanelRightOpen className="w-4 h-4 text-teal-600" />
               <span className="text-xs font-bold text-slate-700">Mở bảng điều khiển</span>
-              {dialogueTurns.length > 0 && (
+              {dialogueTurnCount > 0 && (
                 <span className="w-5 h-5 rounded-full bg-teal-600 text-white text-[10px] font-bold flex items-center justify-center">
-                  {dialogueTurns.length}
+                  {dialogueTurnCount}
                 </span>
               )}
             </button>
@@ -320,4 +320,4 @@ export const MainLayout: React.FC = () => {
       )}
     </div>
   );
-};
+});

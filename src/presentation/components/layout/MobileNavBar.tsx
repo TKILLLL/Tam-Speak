@@ -2,18 +2,16 @@ import React from 'react';
 import { Sparkles, MessageSquare, Target, BarChart3, Menu } from 'lucide-react';
 import { useTamSpeakStore, NavigationView } from '../../store';
 
-export const MobileNavBar: React.FC = () => {
-  const {
-    currentView,
-    setCurrentView,
-    user,
-    setAuthModalOpen,
-    toggleSidebar,
-    hasCompletedOnboarding,
-  } = useTamSpeakStore();
+export const MobileNavBar: React.FC = React.memo(() => {
+  const currentView = useTamSpeakStore((s) => s.currentView);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
+  const hasUser = useTamSpeakStore((s) => Boolean(s.user));
+  const setAuthModalOpen = useTamSpeakStore((s) => s.setAuthModalOpen);
+  const toggleSidebar = useTamSpeakStore((s) => s.toggleSidebar);
+  const hasCompletedOnboarding = useTamSpeakStore((s) => s.hasCompletedOnboarding);
 
   const handleNav = (view: NavigationView) => {
-    if (view === 'profile' && !user) {
+    if (view === 'profile' && !hasUser) {
       setAuthModalOpen(true);
       return;
     }
@@ -120,4 +118,4 @@ export const MobileNavBar: React.FC = () => {
       </button>
     </nav>
   );
-};
+});

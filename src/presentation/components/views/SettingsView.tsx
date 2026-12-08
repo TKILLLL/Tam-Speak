@@ -58,19 +58,17 @@ export function formatGeminiTestErrorMessage(status: number, rawMsg: string): st
 }
 
 export const SettingsView: React.FC = () => {
-  const {
-    user,
-    activeAIVoice,
-    setActiveAIVoice,
-    activeAIProvider,
-    setActiveAIProvider,
-    feedbackLanguage,
-    setFeedbackLanguage,
-    practiceMode,
-    setPracticeMode,
-    targetLevel,
-    setTargetLevel,
-  } = useTamSpeakStore();
+  const userId = useTamSpeakStore((s) => s.user?.id || null);
+  const activeAIVoice = useTamSpeakStore((s) => s.activeAIVoice);
+  const setActiveAIVoice = useTamSpeakStore((s) => s.setActiveAIVoice);
+  const activeAIProvider = useTamSpeakStore((s) => s.activeAIProvider);
+  const setActiveAIProvider = useTamSpeakStore((s) => s.setActiveAIProvider);
+  const feedbackLanguage = useTamSpeakStore((s) => s.feedbackLanguage);
+  const setFeedbackLanguage = useTamSpeakStore((s) => s.setFeedbackLanguage);
+  const practiceMode = useTamSpeakStore((s) => s.practiceMode);
+  const setPracticeMode = useTamSpeakStore((s) => s.setPracticeMode);
+  const targetLevel = useTamSpeakStore((s) => s.targetLevel);
+  const setTargetLevel = useTamSpeakStore((s) => s.setTargetLevel);
 
   // 1. Google Gemini BYOK State
   const [geminiKey, setGeminiKey] = useState('');
@@ -120,7 +118,7 @@ export const SettingsView: React.FC = () => {
   // Load existing settings from user-scoped storage on mount or user change
   useEffect(() => {
     let active = true;
-    const currentUserId = user?.id || null;
+    const currentUserId = userId;
 
     // Load unified settings bundle
     const savedBundle = UserStorageService.getUserSettings(currentUserId);
@@ -143,11 +141,18 @@ export const SettingsView: React.FC = () => {
       setGeminiKey(savedGemini.trim());
       container.aiGateway.setPersonalKey?.('gemini', savedGemini.trim(), currentUserId);
       setPersonalApiKey(savedGemini.trim());
-      void container.aiGateway.refreshAvailableModels(savedGemini.trim()).then((models) => {
-        if (active && isMountedRef.current) {
-          setGeminiModels(models);
-        }
-      });
+      void container.aiGateway
+        .refreshAvailableModels(savedGemini.trim())
+        .then((models) => {
+          if (active && isMountedRef.current) {
+            setGeminiModels(models);
+          }
+        })
+        .catch(() => {
+          if (active && isMountedRef.current) {
+            setGeminiModels([...GEMINI_MODELS_FALLBACK_CHAIN]);
+          }
+        });
     } else {
       setGeminiKey('');
       setGeminiModels([...GEMINI_MODELS_FALLBACK_CHAIN]);
@@ -156,7 +161,7 @@ export const SettingsView: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [user?.id, setActiveAIProvider, setActiveAIVoice, setFeedbackLanguage, setPracticeMode, setTargetLevel]);
+  }, [userId, setActiveAIProvider, setActiveAIVoice, setFeedbackLanguage, setPracticeMode, setTargetLevel]);
 
   // Subscribe to system voices loaded event
   useEffect(() => {
@@ -194,7 +199,7 @@ export const SettingsView: React.FC = () => {
       if (!isMountedRef.current || controller.signal.aborted) return;
 
       if (response.ok) {
-        const currentUserId = user?.id || null;
+        const currentUserId = userId;
         UserStorageService.setUserPersonalApiKey(trimmedKey, currentUserId);
         container.aiGateway.setPersonalKey?.('gemini', trimmedKey, currentUserId);
         setPersonalApiKey(trimmedKey);
@@ -204,7 +209,9 @@ export const SettingsView: React.FC = () => {
           message: 'Valid API Key! Đã xác thực thành công và lưu vào Local Vault của bạn.',
         });
         setStatusMessage('Đã tự động lưu Google Gemini API Key cá nhân vào Local Vault của bạn!');
-        const discovered = await container.aiGateway.refreshAvailableModels(trimmedKey);
+        const discovered = await container.aiGateway
+          .refreshAvailableModels(trimmedKey)
+          .catch(() => [...GEMINI_MODELS_FALLBACK_CHAIN]);
         if (isMountedRef.current) {
           setGeminiModels(discovered);
           scheduleStatusClear(3500);
@@ -243,7 +250,7 @@ export const SettingsView: React.FC = () => {
     setIsSaving(true);
     try {
       const trimmedKey = geminiKey.trim();
-      const currentUserId = user?.id || null;
+      const currentUserId = userId;
 
       if (trimmedKey) {
         UserStorageService.setUserPersonalApiKey(trimmedKey, currentUserId);
@@ -281,7 +288,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleClearGemini = () => {
-    const currentUserId = user?.id || null;
+    const currentUserId = userId;
     UserStorageService.clearUserPersonalApiKey(currentUserId);
     container.aiGateway.setPersonalKey?.('gemini', null, currentUserId);
     clearPersonalApiKey();
@@ -304,7 +311,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleVoiceOverrideChange = (persona: string, voiceName: string) => {
-    const currentUserId = user?.id || null;
+    const currentUserId = userId;
     container.speechTTSEngine.setManualVoiceOverride(persona, voiceName, currentUserId);
     setStatusMessage(`Đã gắn giọng "${voiceName}" cho persona ${persona}`);
     scheduleStatusClear(3000);
@@ -368,7 +375,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="space-y-3 p-4 rounded-2xl bg-slate-50 border border-slate-200/80">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-teal-600" />
                 <label className="text-xs font-bold text-slate-800">
@@ -423,7 +430,7 @@ export const SettingsView: React.FC = () => {
             )}
 
             {/* Actions */}
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
                 onClick={handleTestGemini}
@@ -681,7 +688,7 @@ export const SettingsView: React.FC = () => {
                     container.aiGateway.setPreferredModel(model);
                     setActiveAIProvider(model);
                   }}
-                  className={`py-2 px-3 rounded-xl border text-xs font-mono font-medium transition-all ${
+                  className={`py-2 px-3 rounded-xl border text-xs font-mono font-medium transition-all truncate ${
                     isSelected
                       ? 'bg-teal-600 text-white border-teal-600 shadow-xs font-bold'
                       : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'

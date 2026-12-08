@@ -7,36 +7,35 @@ import { PracticeSession, DialogueTurn } from '../../../domain/entities/Practice
 import { aiService } from '../../../infrastructure/ai/AIService';
 import { SpeechNoiseFilter } from '../../../infrastructure/audio/SpeechNoiseFilter';
 import { SharedAudioContext } from '../../../infrastructure/audio/SharedAudioContext';
+import { resolveTranscriptWithAudioFallback } from './voiceInputHelpers';
 
-export const HoldSpaceToTalk: React.FC = () => {
-  const {
-    setOrbState,
-    isAutoVadEnabled,
-    toggleAutoVad,
-    activeTopic,
-    setActiveTopic,
-    activeTopicTitle,
-    activePart,
-    setActivePart,
-    activeSession,
-    setActiveSession,
-    lastAIMessage,
-    setLastAIMessage,
-    currentExaminerPrompt,
-    setCurrentExaminerPrompt,
-    toggleHideLastMessage,
-    isLastMessageHidden,
-    user,
-    setRightPanelTab,
-    addDialogueTurn,
-    updateDialogueTurn,
-    addPronunciationMistake,
-    setLiveSpeechTranscript,
-    setMockTestProgress,
-    guestTrialTurns,
-    incrementGuestTrialTurns,
-    openAuthModal,
-  } = useTamSpeakStore();
+export const HoldSpaceToTalk: React.FC = React.memo(() => {
+  const setOrbState = useTamSpeakStore((s) => s.setOrbState);
+  const isAutoVadEnabled = useTamSpeakStore((s) => s.isAutoVadEnabled);
+  const toggleAutoVad = useTamSpeakStore((s) => s.toggleAutoVad);
+  const activeTopic = useTamSpeakStore((s) => s.activeTopic);
+  const setActiveTopic = useTamSpeakStore((s) => s.setActiveTopic);
+  const activeTopicTitle = useTamSpeakStore((s) => s.activeTopicTitle);
+  const activePart = useTamSpeakStore((s) => s.activePart);
+  const setActivePart = useTamSpeakStore((s) => s.setActivePart);
+  const activeSession = useTamSpeakStore((s) => s.activeSession);
+  const setActiveSession = useTamSpeakStore((s) => s.setActiveSession);
+  const lastAIMessage = useTamSpeakStore((s) => s.lastAIMessage);
+  const setLastAIMessage = useTamSpeakStore((s) => s.setLastAIMessage);
+  const currentExaminerPrompt = useTamSpeakStore((s) => s.currentExaminerPrompt);
+  const setCurrentExaminerPrompt = useTamSpeakStore((s) => s.setCurrentExaminerPrompt);
+  const toggleHideLastMessage = useTamSpeakStore((s) => s.toggleHideLastMessage);
+  const isLastMessageHidden = useTamSpeakStore((s) => s.isLastMessageHidden);
+  const user = useTamSpeakStore((s) => s.user);
+  const setRightPanelTab = useTamSpeakStore((s) => s.setRightPanelTab);
+  const addDialogueTurn = useTamSpeakStore((s) => s.addDialogueTurn);
+  const updateDialogueTurn = useTamSpeakStore((s) => s.updateDialogueTurn);
+  const addPronunciationMistake = useTamSpeakStore((s) => s.addPronunciationMistake);
+  const setLiveSpeechTranscript = useTamSpeakStore((s) => s.setLiveSpeechTranscript);
+  const setMockTestProgress = useTamSpeakStore((s) => s.setMockTestProgress);
+  const incrementGuestTrialTurns = useTamSpeakStore((s) => s.incrementGuestTrialTurns);
+  const openAuthModal = useTamSpeakStore((s) => s.openAuthModal);
+  const orbState = useTamSpeakStore((s) => s.orbState);
 
   const [isHolding, setIsHolding] = useState(false);
   const audioAnalyzer = useAudioAnalyzer();
@@ -75,7 +74,7 @@ export const HoldSpaceToTalk: React.FC = () => {
       setRightPanelTab('quick_start');
       return;
     }
-    if (!user && guestTrialTurns >= 4) {
+    if (!user && useTamSpeakStore.getState().guestTrialTurns >= 4) {
       openAuthModal('signup', true);
       return;
     }
@@ -176,9 +175,7 @@ export const HoldSpaceToTalk: React.FC = () => {
       // 4. Start MediaRecorder
       await container.audioRecorderEngine.start(micStream);
       if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
-        void container.audioRecorderEngine
-          .stop(currentUserId, currentSessionId)
-          .catch(() => {});
+        container.audioRecorderEngine.cancel();
         audioAnalyzer.stopAnalyzing(0);
         return;
       }
@@ -219,7 +216,7 @@ export const HoldSpaceToTalk: React.FC = () => {
         alert('Microphone permission was denied. Please allow microphone access in your browser settings to practice speaking.');
       }
     }
-  }, [activeSession, activeTopic, audioAnalyzer, guestTrialTurns, openAuthModal, scheduleVadSilenceSubmit, setActiveSession, setActiveTopic, setLiveSpeechTranscript, setOrbState, setRightPanelTab, user]);
+  }, [activeSession, activeTopic, audioAnalyzer, openAuthModal, scheduleVadSilenceSubmit, setActiveSession, setActiveTopic, setLiveSpeechTranscript, setOrbState, setRightPanelTab, user]);
 
   const stopVoiceInput = useCallback(async () => {
     if (!isHoldingRef.current) return;
@@ -258,6 +255,21 @@ export const HoldSpaceToTalk: React.FC = () => {
       return;
     }
 
+    const topicName = activeTopicTitle || activeTopic?.title || 'Daily Conversation';
+    const promptToEvaluate = currentExaminerPrompt || lastAIMessage || 'Introduce yourself';
+    const topicContext = `${topicName} — ${promptToEvaluate}`;
+
+    spokenTranscript = await resolveTranscriptWithAudioFallback({
+      spokenTranscript,
+      recResult,
+      analyzerStats,
+      topicContext,
+      transcribeAudio: container.aiGateway.transcribeAudio
+        ? (blob, ctx) => container.aiGateway.transcribeAudio!(blob, ctx)
+        : undefined,
+    });
+    if (!isMountedRef.current) return;
+
     const actualDurationSeconds = recResult.durationSeconds || Math.max(1, analyzerStats.durationSeconds);
 
     // Accidental Noise & Murmur Filter
@@ -268,6 +280,14 @@ export const HoldSpaceToTalk: React.FC = () => {
       return;
     }
     spokenTranscript = validation.cleanedText;
+    const finalWordCount = spokenTranscript.split(/\s+/).filter(Boolean).length;
+    const resolvedWpm = Math.round(
+      analyzerStats.wpm > 0
+        ? analyzerStats.wpm
+        : actualDurationSeconds > 0
+        ? (finalWordCount / actualDurationSeconds) * 60
+        : 0
+    );
     const audioUrl = URL.createObjectURL(recResult.blob);
     const guestTrialTurn = !user ? incrementGuestTrialTurns() : null;
 
@@ -283,7 +303,7 @@ export const HoldSpaceToTalk: React.FC = () => {
       actualDurationSeconds,
       hesitationsDetected: analyzerStats.hesitations.length,
       hesitationMarkers: analyzerStats.hesitations,
-      wpm: Math.round(analyzerStats.wpm),
+      wpm: resolvedWpm,
       mistakes: [],
     };
     addDialogueTurn(userTurn);
@@ -329,9 +349,6 @@ export const HoldSpaceToTalk: React.FC = () => {
 
     // 7. Call real Gemini AI Examiner Turn Evaluation
     try {
-      const topicName = activeTopicTitle || activeTopic?.title || 'Daily Conversation';
-      const promptToEvaluate = currentExaminerPrompt || lastAIMessage || 'Introduce yourself';
-
       const turnResult = await aiService.generateExaminerTurn({
         topicTitle: topicName,
         currentQuestion: promptToEvaluate,
@@ -340,6 +357,7 @@ export const HoldSpaceToTalk: React.FC = () => {
         nextPlannedQuestion: plannedNextQuestion || undefined,
         isFullMock: Boolean(currentMock),
         partName: activePart,
+        signal: abortController.signal,
       });
 
       // Async Race Condition Check: If aborted, switched topic, or unmounted while AI was formulating response, drop result safely
@@ -554,8 +572,6 @@ export const HoldSpaceToTalk: React.FC = () => {
     };
   }, [toggleHideLastMessage]);
 
-  const orbState = useTamSpeakStore((s) => s.orbState);
-
   // Unmount Cleanup: strictly abort any ongoing recognition, recorders, TTS, silence timers and reset hot-mic ONCE on unmount
   useEffect(() => {
     isMountedRef.current = true;
@@ -570,9 +586,7 @@ export const HoldSpaceToTalk: React.FC = () => {
       container.speechTTSEngine.stop();
       container.speechSTTEngine.stop();
       container.speechSTTEngine.abort();
-      void container.audioRecorderEngine
-        .stop(useTamSpeakStore.getState().user?.id || 'guest-user', currentSessionIdRef.current || 'unmount')
-        .catch(() => {});
+      container.audioRecorderEngine.cancel();
       audioAnalyzerRef.current.stopAnalyzing(0);
       if (activeAbortControllerRef.current) {
         activeAbortControllerRef.current.abort();
@@ -739,4 +753,4 @@ export const HoldSpaceToTalk: React.FC = () => {
       </div>
     </div>
   );
-};
+});

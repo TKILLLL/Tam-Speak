@@ -1,22 +1,29 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { Layers, MessageSquare, Award, BookOpen, Maximize2, Minimize2, X, ChevronRight } from 'lucide-react';
 import { useTamSpeakStore, RightPanelTab } from '../../store';
 import { QuickStartTab } from './QuickStartTab';
 import { QnATab } from './QnATab';
-import { ScoringTab } from './ScoringTab';
-import { VocabHintsTab } from './VocabHintsTab';
 
-export const RightControlPanel: React.FC = () => {
-  const {
-    rightPanelTab,
-    setRightPanelTab,
-    rightPanelExpanded,
-    setRightPanelExpanded,
-    setRightPanelCollapsed,
-    rightPanelOpenMobile,
-    setRightPanelOpenMobile,
-    user,
-  } = useTamSpeakStore();
+const ScoringTab = lazy(() => import('./ScoringTab').then((m) => ({ default: m.ScoringTab })));
+const VocabHintsTab = lazy(() => import('./VocabHintsTab').then((m) => ({ default: m.VocabHintsTab })));
+
+const PanelTabSkeleton: React.FC = () => (
+  <div className="flex-1 space-y-3 p-3 animate-pulse">
+    <div className="h-14 rounded-2xl bg-slate-100" />
+    <div className="h-20 rounded-2xl bg-slate-100" />
+    <div className="h-20 rounded-2xl bg-slate-100" />
+  </div>
+);
+
+export const RightControlPanel: React.FC = React.memo(() => {
+  const rightPanelTab = useTamSpeakStore((s) => s.rightPanelTab);
+  const setRightPanelTab = useTamSpeakStore((s) => s.setRightPanelTab);
+  const rightPanelExpanded = useTamSpeakStore((s) => s.rightPanelExpanded);
+  const setRightPanelExpanded = useTamSpeakStore((s) => s.setRightPanelExpanded);
+  const setRightPanelCollapsed = useTamSpeakStore((s) => s.setRightPanelCollapsed);
+  const rightPanelOpenMobile = useTamSpeakStore((s) => s.rightPanelOpenMobile);
+  const setRightPanelOpenMobile = useTamSpeakStore((s) => s.setRightPanelOpenMobile);
+  const hasUser = useTamSpeakStore((s) => Boolean(s.user));
 
   const allTabs: Array<{ id: RightPanelTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'quick_start', label: 'Quick Start', shortLabel: 'Start', icon: Layers },
@@ -24,7 +31,7 @@ export const RightControlPanel: React.FC = () => {
     { id: 'scoring', label: 'Scoring', shortLabel: 'Score', icon: Award },
     { id: 'vocab_hints', label: 'Vocab Hints', shortLabel: 'Vocab', icon: BookOpen },
   ];
-  const tabs = user ? allTabs : allTabs.filter((tab) => tab.id === 'quick_start' || tab.id === 'qna');
+  const tabs = hasUser ? allTabs : allTabs.filter((tab) => tab.id === 'quick_start' || tab.id === 'qna');
 
   return (
     <>
@@ -102,13 +109,21 @@ export const RightControlPanel: React.FC = () => {
         </div>
 
         {/* Tab Content Display */}
-        <div className="flex-1 flex flex-col overflow-hidden">
+        <div className="flex-1 flex flex-col overflow-hidden min-h-0">
           {rightPanelTab === 'quick_start' && <QuickStartTab />}
           {rightPanelTab === 'qna' && <QnATab />}
-          {rightPanelTab === 'scoring' && <ScoringTab />}
-          {rightPanelTab === 'vocab_hints' && <VocabHintsTab />}
+          {rightPanelTab === 'scoring' && (
+            <Suspense fallback={<PanelTabSkeleton />}>
+              <ScoringTab />
+            </Suspense>
+          )}
+          {rightPanelTab === 'vocab_hints' && (
+            <Suspense fallback={<PanelTabSkeleton />}>
+              <VocabHintsTab />
+            </Suspense>
+          )}
         </div>
       </aside>
     </>
   );
-};
+});

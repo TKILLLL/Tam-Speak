@@ -14,16 +14,14 @@ import { useTamSpeakStore } from '../../store';
 import { container } from '../../../di/DIContainer';
 import { MiniScratchpadDrawer } from './MiniScratchpadDrawer';
 
-export const QnATab: React.FC = () => {
-  const {
-    dialogueTurns,
-    isLastMessageHidden,
-    revealedTurnIds,
-    hasShownRevealWarningInSession,
-    openRevealWarningModal,
-    revealTurn,
-    showPenaltyToast,
-  } = useTamSpeakStore();
+export const QnATab: React.FC = React.memo(() => {
+  const dialogueTurns = useTamSpeakStore((s) => s.dialogueTurns);
+  const isLastMessageHidden = useTamSpeakStore((s) => s.isLastMessageHidden);
+  const revealedTurnIds = useTamSpeakStore((s) => s.revealedTurnIds);
+  const hasShownRevealWarningInSession = useTamSpeakStore((s) => s.hasShownRevealWarningInSession);
+  const openRevealWarningModal = useTamSpeakStore((s) => s.openRevealWarningModal);
+  const revealTurn = useTamSpeakStore((s) => s.revealTurn);
+  const showPenaltyToast = useTamSpeakStore((s) => s.showPenaltyToast);
 
   const [expandedTurnId, setExpandedTurnId] = useState<string | null>(null);
   const [activeMistakePopover, setActiveMistakePopover] = useState<{
@@ -72,14 +70,16 @@ export const QnATab: React.FC = () => {
       return <p className="text-slate-800 leading-relaxed font-normal">{text}</p>;
     }
 
-    const mistakeMap = new Map(mistakes.map((m) => [m.word.toLowerCase(), m]));
+    const mistakeMap = new Map(
+      mistakes.map((m) => [m.word.toLowerCase().replace(/[^a-z0-9']/g, ''), m])
+    );
     const tokens = text.split(/(\s+)/);
 
     return (
-      <div className="space-y-1.5">
-        <p className="text-slate-800 leading-relaxed font-normal">
+      <div className="space-y-1.5 min-w-0">
+        <p className="text-slate-800 leading-relaxed font-normal break-words">
           {tokens.map((token, idx) => {
-            const clean = token.toLowerCase().replace(/[^a-z]/g, '');
+            const clean = token.toLowerCase().replace(/[^a-z0-9']/g, '');
             const mistake = mistakeMap.get(clean);
 
             if (mistake) {
@@ -194,7 +194,7 @@ export const QnATab: React.FC = () => {
   return (
     <div
       onClick={() => setActiveMistakePopover(null)}
-      className="flex-1 flex flex-col h-full overflow-hidden select-none"
+      className="flex-1 flex flex-col h-full min-h-0 overflow-hidden select-none"
     >
       {/* Dialogue Stream */}
       <div className="flex-1 overflow-y-auto pr-1 space-y-3.5 mb-2">
@@ -314,7 +314,7 @@ export const QnATab: React.FC = () => {
                                   key={mIdx}
                                   className="flex items-center justify-between bg-slate-50 p-1.5 rounded-lg border border-slate-100"
                                 >
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex items-center gap-2 flex-wrap min-w-0">
                                     <span className="text-red-700 font-semibold line-through">
                                       {m.word}
                                     </span>
@@ -322,7 +322,7 @@ export const QnATab: React.FC = () => {
                                     <span className="font-mono text-teal-700 font-bold bg-teal-50 px-1 rounded">
                                       {m.ipa}
                                     </span>
-                                    <span className="text-slate-500 text-[10px]">
+                                    <span className="text-slate-500 text-[10px] break-words">
                                       ({m.reason})
                                     </span>
                                   </div>
@@ -362,4 +362,4 @@ export const QnATab: React.FC = () => {
       <MiniScratchpadDrawer />
     </div>
   );
-};
+});

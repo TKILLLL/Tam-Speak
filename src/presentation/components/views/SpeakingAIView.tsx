@@ -20,10 +20,11 @@ import { LiveSpeechDetectionBar } from '../voice-stage/LiveSpeechDetectionBar';
 import { container } from '../../../di/DIContainer';
 import { aiService } from '../../../infrastructure/ai/AIService';
 import { GeminiStreamingService, SentenceTTSQueue } from '../../../infrastructure/ai/GeminiStreamingService';
+import { resolveTranscriptWithAudioFallback } from '../voice-stage/voiceInputHelpers';
 
 const geminiStreamingService = new GeminiStreamingService();
 
-const MiniGlowingOrb: React.FC<{ orbState: OrbState }> = ({
+const MiniGlowingOrb: React.FC<{ orbState: OrbState }> = React.memo(({
   orbState,
 }) => {
   const coreRef = useRef<HTMLDivElement>(null);
@@ -81,26 +82,25 @@ const MiniGlowingOrb: React.FC<{ orbState: OrbState }> = ({
       </div>
     </div>
   );
-};
+});
 
-export const SpeakingAIView: React.FC = () => {
-  const {
-    orbState,
-    setOrbState,
-    setLiveSpeechTranscript,
-    isAutoVadEnabled,
-    setIsAutoVadEnabled,
-    toggleAutoVad,
-    user,
-    ephemeralMessages,
-    addEphemeralMessage,
-    updateEphemeralMessage,
-    removeEphemeralMessage,
-    clearEphemeralMessages,
-    addPronunciationMistake,
-    setCurrentView,
-    activeAIProvider,
-  } = useTamSpeakStore();
+export const SpeakingAIView: React.FC = React.memo(() => {
+  const orbState = useTamSpeakStore((s) => s.orbState);
+  const setOrbState = useTamSpeakStore((s) => s.setOrbState);
+  const setLiveSpeechTranscript = useTamSpeakStore((s) => s.setLiveSpeechTranscript);
+  const isAutoVadEnabled = useTamSpeakStore((s) => s.isAutoVadEnabled);
+  const setIsAutoVadEnabled = useTamSpeakStore((s) => s.setIsAutoVadEnabled);
+  const toggleAutoVad = useTamSpeakStore((s) => s.toggleAutoVad);
+  const userId = useTamSpeakStore((s) => s.user?.id);
+  const userDisplayName = useTamSpeakStore((s) => s.user?.displayName);
+  const ephemeralMessages = useTamSpeakStore((s) => s.ephemeralMessages);
+  const addEphemeralMessage = useTamSpeakStore((s) => s.addEphemeralMessage);
+  const updateEphemeralMessage = useTamSpeakStore((s) => s.updateEphemeralMessage);
+  const removeEphemeralMessage = useTamSpeakStore((s) => s.removeEphemeralMessage);
+  const clearEphemeralMessages = useTamSpeakStore((s) => s.clearEphemeralMessages);
+  const addPronunciationMistake = useTamSpeakStore((s) => s.addPronunciationMistake);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
+  const activeAIProvider = useTamSpeakStore((s) => s.activeAIProvider);
 
   const [isHolding, setIsHolding] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -134,10 +134,10 @@ export const SpeakingAIView: React.FC = () => {
     isMountedRef.current = true;
 
     // 1. 100% Dynamic Contextual AI Greeting via Gemini when entering view
-    if (ephemeralMessages.length === 0) {
+    if (useTamSpeakStore.getState().ephemeralMessages.length === 0) {
       setOrbState('thinking');
       aiService
-        .generateAlexGreeting(user?.displayName)
+        .generateAlexGreeting(userDisplayName)
         .then((greeting) => {
           if (!isMountedRef.current) return;
           const initGreetingTurn: EphemeralTurn = {
@@ -197,9 +197,7 @@ export const SpeakingAIView: React.FC = () => {
       container.speechTTSEngine.stop();
       container.speechSTTEngine.stop();
       container.speechSTTEngine.abort();
-      void container.audioRecorderEngine
-        .stop(useTamSpeakStore.getState().user?.id || 'guest-user', sessionIdRef.current)
-        .catch(() => {});
+      container.audioRecorderEngine.cancel();
       audioAnalyzerRef.current.stopAnalyzing(0);
       setIsAutoVadEnabled(false);
 
@@ -282,9 +280,7 @@ export const SpeakingAIView: React.FC = () => {
 
       await container.audioRecorderEngine.start(micStream);
       if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
-        void container.audioRecorderEngine
-          .stop(user?.id || 'guest-user', sessionIdRef.current)
-          .catch(() => {});
+        container.audioRecorderEngine.cancel();
         audioAnalyzer.stopAnalyzing(0);
         return;
       }
@@ -312,7 +308,7 @@ export const SpeakingAIView: React.FC = () => {
       isHoldingRef.current = false;
       setLiveSpeechTranscript('');
     }
-  }, [audioAnalyzer, scheduleVadSilenceSubmit, setLiveSpeechTranscript, setOrbState, user?.id]);
+  }, [audioAnalyzer, scheduleVadSilenceSubmit, setLiveSpeechTranscript, setOrbState]);
 
   // Stop Voice Input & Send to AI Best Friend with Full History & Contextual Phonetic Auto-Correction
   const stopVoiceInput = useCallback(async () => {
@@ -332,11 +328,10 @@ export const SpeakingAIView: React.FC = () => {
 
     // 2. Stop Audio Analyzer & MediaRecorder
     const wordCount = spokenTranscript.split(/\s+/).filter(Boolean).length;
-    const userId = user?.id || 'guest-user';
-    const tempSessionId = `speaking-ai-${Date.now()}`;
+    const currentUserId = userId || 'guest-user';
     let recResult: { recordingId: string; blob: Blob; mimeType: string; durationSeconds: number } | null = null;
     try {
-      recResult = await container.audioRecorderEngine.stop(userId, tempSessionId);
+      recResult = await container.audioRecorderEngine.stop(currentUserId, 'ephemeral-speaking-ai');
     } catch {
       // safe fallback
     }
@@ -349,6 +344,25 @@ export const SpeakingAIView: React.FC = () => {
       setOrbState('idle');
       return;
     }
+
+    const latestAiText = useTamSpeakStore
+      .getState()
+      .ephemeralMessages.filter((m) => m.speaker === 'ai')
+      .slice(-1)[0]?.text;
+    const topicContext = latestAiText
+      ? `Speaking AI conversation with Alex. Latest prompt: ${latestAiText}`
+      : 'Casual English conversation with Alex';
+
+    spokenTranscript = await resolveTranscriptWithAudioFallback({
+      spokenTranscript,
+      recResult,
+      analyzerStats,
+      topicContext,
+      transcribeAudio: container.aiGateway.transcribeAudio
+        ? (blob, ctx) => container.aiGateway.transcribeAudio!(blob, ctx)
+        : undefined,
+    });
+    if (!isMountedRef.current) return;
 
     const actualDurationSeconds = recResult.durationSeconds || 1;
     const speechValidation = SpeechNoiseFilter.validateSpeech(spokenTranscript, actualDurationSeconds);
@@ -467,7 +481,7 @@ export const SpeakingAIView: React.FC = () => {
     audioAnalyzer,
     setLiveSpeechTranscript,
     setOrbState,
-    user?.id,
+    userId,
     activeAIProvider,
   ]);
 
@@ -738,10 +752,10 @@ export const SpeakingAIView: React.FC = () => {
       <section className="flex-1 overflow-y-auto px-3 sm:px-6 py-3 sm:py-4 space-y-3.5">
         <div className="max-w-3xl w-full mx-auto space-y-3.5">
           {errorMessage && (
-            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs flex items-center justify-between shadow-2xs gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-                <span className="font-medium truncate">{errorMessage}</span>
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs flex flex-wrap items-center justify-between shadow-2xs gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                <span className="font-medium break-words">{errorMessage}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
@@ -833,17 +847,17 @@ export const SpeakingAIView: React.FC = () => {
 
               {/* User Native Tip & Mispronounced Word Cards */}
               {msg.speaker === 'user' && (
-                <div className="max-w-xl w-full space-y-1.5 mt-1.5">
+                <div className="max-w-[88%] sm:max-w-xl w-full space-y-1.5 mt-1.5">
                   {/* Mispronounced Words (Auto-saved to Pronunciation Lab) */}
                   {msg.mispronouncedWords && msg.mispronouncedWords.length > 0 && (
                     <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-start gap-2">
                       <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                      <div className="space-y-0.5 flex-1">
+                      <div className="space-y-0.5 flex-1 min-w-0">
                         <span className="font-bold text-[10px] uppercase tracking-wider text-amber-800 block">
                           Phonetic Friction (Saved to Pronunciation Lab)
                         </span>
                         {msg.mispronouncedWords.map((item, idx) => (
-                          <div key={idx} className="flex items-baseline gap-1.5">
+                          <div key={idx} className="flex items-baseline gap-1.5 flex-wrap">
                             <span className="font-bold text-slate-900">{item.word}</span>
                             <span className="font-mono text-teal-700 text-[10px]">{item.ipa}</span>
                             <span className="text-slate-600 text-[10px]">- {item.reason}</span>
@@ -1017,4 +1031,4 @@ export const SpeakingAIView: React.FC = () => {
       </footer>
     </div>
   );
-};
+});

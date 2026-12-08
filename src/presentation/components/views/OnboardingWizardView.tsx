@@ -17,7 +17,10 @@ import { UserStorageService } from '../../../infrastructure/security/UserStorage
 import { supabase, isSupabaseConfigured } from '../../../infrastructure/database/supabase/supabaseClient';
 
 export const OnboardingWizardView: React.FC = () => {
-  const { user, setUser, setHasCompletedOnboarding, setCurrentView } = useTamSpeakStore();
+  const user = useTamSpeakStore((s) => s.user);
+  const setUser = useTamSpeakStore((s) => s.setUser);
+  const setHasCompletedOnboarding = useTamSpeakStore((s) => s.setHasCompletedOnboarding);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
@@ -61,6 +64,7 @@ export const OnboardingWizardView: React.FC = () => {
   const [isRecording, setIsRecording] = useState(false);
   const [recordingText, setRecordingText] = useState('');
   const transcriptBufferRef = useRef('');
+  const isMountedRef = useRef(true);
   const isRecordingRef = useRef(false);
   isRecordingRef.current = isRecording;
 
@@ -94,10 +98,12 @@ export const OnboardingWizardView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     let active = true;
     void loadQuestions(() => active);
     return () => {
       active = false;
+      isMountedRef.current = false;
       container.speechTTSEngine.stop();
       if (isRecordingRef.current) {
         container.speechSTTEngine.stop();
@@ -136,13 +142,16 @@ export const OnboardingWizardView: React.FC = () => {
 
       container.speechSTTEngine.start({
         onUpdate: (finalText, interimText) => {
+          if (!isMountedRef.current) return;
           const combined = `${finalText} ${interimText}`.trim();
           transcriptBufferRef.current = combined;
           setRecordingText(combined);
         },
         onError: (err) => {
           console.warn('STT warning:', err);
-          setIsRecording(false);
+          if (isMountedRef.current) {
+            setIsRecording(false);
+          }
           isRecordingRef.current = false;
         },
       });
@@ -199,17 +208,23 @@ export const OnboardingWizardView: React.FC = () => {
 
     try {
       const result = await aiService.evaluatePlacementTest(questionsWithAnswers);
-      setEvaluationResult(result);
+      if (isMountedRef.current) {
+        setEvaluationResult(result);
+      }
     } catch {
-      setEvaluationResult({
-        overallBand: 6.0,
-        cefrLevel: 'b2',
-        summaryFeedback: 'Khả năng giao tiếp rõ ràng, ngữ điệu tự nhiên với phản xạ từ vựng tốt.',
-        strengths: ['Phát âm rõ ràng các âm cơ bản', 'Tự tin trả lời mạch lạc'],
-        weaknesses: ['Mở rộng thêm các liên từ phụ thuộc phức tạp', 'Chú ý trọng âm từ đa âm tiết'],
-      });
+      if (isMountedRef.current) {
+        setEvaluationResult({
+          overallBand: 6.0,
+          cefrLevel: 'b2',
+          summaryFeedback: 'Khả năng giao tiếp rõ ràng, ngữ điệu tự nhiên với phản xạ từ vựng tốt.',
+          strengths: ['Phát âm rõ ràng các âm cơ bản', 'Tự tin trả lời mạch lạc'],
+          weaknesses: ['Mở rộng thêm các liên từ phụ thuộc phức tạp', 'Chú ý trọng âm từ đa âm tiết'],
+        });
+      }
     } finally {
-      setEvaluating(false);
+      if (isMountedRef.current) {
+        setEvaluating(false);
+      }
     }
   };
 
@@ -255,19 +270,24 @@ export const OnboardingWizardView: React.FC = () => {
     }
 
     if (isSupabaseConfigured() && user?.id) {
-      void supabase
-        .from('profiles')
-        .update({
-          display_name: updatedProfile.displayName,
-          target_band: updatedProfile.targetBand,
-          current_level: updatedProfile.currentLevel,
-          has_completed_onboarding: true,
-        })
-        .eq('id', user.id)
+      void Promise.resolve(
+        supabase
+          .from('profiles')
+          .update({
+            display_name: updatedProfile.displayName,
+            target_band: updatedProfile.targetBand,
+            current_level: updatedProfile.currentLevel,
+            has_completed_onboarding: true,
+          })
+          .eq('id', user.id)
+      )
         .then(({ error }) => {
           if (error) {
             console.warn('Could not sync onboarding profile to Supabase:', error.message);
           }
+        })
+        .catch(() => {
+          // ignore offline sync error
         });
     }
 
@@ -346,7 +366,7 @@ export const OnboardingWizardView: React.FC = () => {
               <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
                 Mục đích học tập chính
               </label>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {[
                   'IELTS Exam Preparation',
                   'Work & Career Advancement',
@@ -459,7 +479,7 @@ export const OnboardingWizardView: React.FC = () => {
 
                 {/* Mic Controls & Actions */}
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                     {isRecording ? (
                       <button
                         type="button"
@@ -563,7 +583,7 @@ export const OnboardingWizardView: React.FC = () => {
                 </div>
 
                 {/* Strengths & Weaknesses */}
-                <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                   <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-100 space-y-1.5">
                     <span className="font-bold text-emerald-900 flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />

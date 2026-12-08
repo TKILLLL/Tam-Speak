@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Award,
   CheckCircle2,
@@ -35,8 +35,21 @@ export const formatCEFRBadgeLabel = (band: number): string => {
   }
 };
 
-export const ScoringTab: React.FC = () => {
-  const { activeSession, setActiveSession, dialogueTurns, activeTopic, user, setUser } = useTamSpeakStore();
+export const ScoringTab: React.FC = React.memo(() => {
+  const activeSession = useTamSpeakStore((s) => s.activeSession);
+  const setActiveSession = useTamSpeakStore((s) => s.setActiveSession);
+  const dialogueTurns = useTamSpeakStore((s) => s.dialogueTurns);
+  const activeTopic = useTamSpeakStore((s) => s.activeTopic);
+  const user = useTamSpeakStore((s) => s.user);
+  const setUser = useTamSpeakStore((s) => s.setUser);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const [evaluating, setEvaluating] = useState(false);
   const [evaluationError, setEvaluationError] = useState<string | null>(null);
   const [evaluationData, setEvaluationData] = useState<{
@@ -161,7 +174,9 @@ export const ScoringTab: React.FC = () => {
         weaknesses: res.detailedFeedback.weaknesses,
       };
 
-      setEvaluationData(evaluated);
+      if (isMountedRef.current) {
+        setEvaluationData(evaluated);
+      }
 
       // Sync overall score and practice minutes to user profile and roadmap
       const newCefr = convertBandToCEFR(evaluated.overallScore);
@@ -194,9 +209,13 @@ export const ScoringTab: React.FC = () => {
         });
       }
     } catch (error) {
-      setEvaluationError((error as Error).message || 'AI scoring failed. Please try again.');
+      if (isMountedRef.current) {
+        setEvaluationError((error as Error).message || 'AI scoring failed. Please try again.');
+      }
     } finally {
-      setEvaluating(false);
+      if (isMountedRef.current) {
+        setEvaluating(false);
+      }
     }
   };
 
@@ -311,7 +330,7 @@ export const ScoringTab: React.FC = () => {
           </div>
 
           {/* 4 Criteria Breakdown */}
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {/* Pronunciation */}
             <div className="p-3 rounded-xl border border-slate-200 bg-white shadow-2xs">
               <div className="flex items-center justify-between mb-1">
@@ -412,4 +431,4 @@ export const ScoringTab: React.FC = () => {
       )}
     </div>
   );
-};
+});

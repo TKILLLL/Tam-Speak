@@ -33,17 +33,15 @@ const NAV_ITEMS: NavItemConfig[] = [
   { id: 'settings', label: 'AI & Voice Settings', shortLabel: 'Config', icon: Settings },
 ];
 
-export const Sidebar: React.FC = () => {
-  const {
-    currentView,
-    setCurrentView,
-    sidebarCollapsed,
-    setSidebarCollapsed,
-    toggleSidebar,
-    user,
-    setAuthModalOpen,
-    hasCompletedOnboarding,
-  } = useTamSpeakStore();
+export const Sidebar: React.FC = React.memo(() => {
+  const currentView = useTamSpeakStore((s) => s.currentView);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
+  const sidebarCollapsed = useTamSpeakStore((s) => s.sidebarCollapsed);
+  const setSidebarCollapsed = useTamSpeakStore((s) => s.setSidebarCollapsed);
+  const toggleSidebar = useTamSpeakStore((s) => s.toggleSidebar);
+  const user = useTamSpeakStore((s) => s.user);
+  const setAuthModalOpen = useTamSpeakStore((s) => s.setAuthModalOpen);
+  const hasCompletedOnboarding = useTamSpeakStore((s) => s.hasCompletedOnboarding);
 
   // On mobile screens, collapse sidebar by default on initial render
   useEffect(() => {
@@ -200,4 +198,4 @@ export const Sidebar: React.FC = () => {
       </aside>
     </>
   );
-};
+});

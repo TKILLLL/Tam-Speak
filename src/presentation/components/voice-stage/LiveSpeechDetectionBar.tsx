@@ -7,7 +7,7 @@ import { useTamSpeakStore } from '../../store';
  * Subscribes to liveSpeechTranscript directly from Zustand to decouple 100ms STT stream
  * updates from the rest of the parent view and avoid 60fps virtual DOM re-renders.
  */
-export const LiveSpeechDetectionBar: React.FC = () => {
+export const LiveSpeechDetectionBar: React.FC = React.memo(() => {
   const liveSpeechTranscript = useTamSpeakStore((s) => s.liveSpeechTranscript);
   const orbState = useTamSpeakStore((s) => s.orbState);
 
@@ -36,4 +36,4 @@ export const LiveSpeechDetectionBar: React.FC = () => {
   }
 
   return null;
-};
+});

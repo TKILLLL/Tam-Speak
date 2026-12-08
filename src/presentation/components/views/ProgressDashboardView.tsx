@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Flame,
   Clock,
@@ -72,7 +72,9 @@ export function computeWeeklyPracticeMinutes(
 }
 
 export const ProgressDashboardView: React.FC = () => {
-  const { user, activeSession, setCurrentView } = useTamSpeakStore();
+  const user = useTamSpeakStore((s) => s.user);
+  const activeSessionId = useTamSpeakStore((s) => s.activeSession?.id);
+  const setCurrentView = useTamSpeakStore((s) => s.setCurrentView);
   const userId = user?.id || 'guest-user';
 
   const [sessions, setSessions] = useState<PracticeSession[]>([]);
@@ -99,26 +101,38 @@ export const ProgressDashboardView: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [userId, activeSession]);
+  }, [userId, activeSessionId]);
 
   // Compute real rolling 7-calendar-day data without overlapping weekday double-counts
-  const weeklyData = computeWeeklyPracticeMinutes(sessions);
+  const weeklyData = useMemo(() => computeWeeklyPracticeMinutes(sessions), [sessions]);
 
   // Compute 100% Real Band Progression
-  const scoredSessions = sessions
-    .filter((s) => s.overallScore !== null)
-    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  const scoredSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => s.overallScore !== null)
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
+    [sessions]
+  );
 
-  const progressionData = scoredSessions.slice(-8).map((s, idx) => ({
-    session: `S${idx + 1}`,
-    overall: s.overallScore ? Number(s.overallScore.getValue().toFixed(1)) : 0,
-    pronunciation: s.pronunciationScore ? Number(s.pronunciationScore.getValue().toFixed(1)) : 0,
-    fluency: s.fluencyScore ? Number(s.fluencyScore.getValue().toFixed(1)) : 0,
-  }));
+  const progressionData = useMemo(
+    () =>
+      scoredSessions.slice(-8).map((s, idx) => ({
+        session: `S${idx + 1}`,
+        overall: s.overallScore ? Number(s.overallScore.getValue().toFixed(1)) : 0,
+        pronunciation: s.pronunciationScore ? Number(s.pronunciationScore.getValue().toFixed(1)) : 0,
+        fluency: s.fluencyScore ? Number(s.fluencyScore.getValue().toFixed(1)) : 0,
+      })),
+    [scoredSessions]
+  );
 
-  const computedSessionMinutes = sessions.reduce(
-    (acc, s) => acc + (s.durationSeconds > 0 ? Math.max(1, Math.round(s.durationSeconds / 60)) : 0),
-    0
+  const computedSessionMinutes = useMemo(
+    () =>
+      sessions.reduce(
+        (acc, s) => acc + (s.durationSeconds > 0 ? Math.max(1, Math.round(s.durationSeconds / 60)) : 0),
+        0
+      ),
+    [sessions]
   );
   const totalMinutes = Math.max(
     user?.totalPracticeMinutes ?? 0,
@@ -218,7 +232,7 @@ export const ProgressDashboardView: React.FC = () => {
         {/* Charts Row: Recharts Line + Bar */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {/* Progression Line Chart */}
-          <div className="p-4 rounded-3xl border border-slate-200 bg-white shadow-2xs space-y-3">
+          <div className="p-4 rounded-3xl border border-slate-200 bg-white shadow-2xs space-y-3 min-w-0">
             <div>
               <h4 className="font-bold text-xs text-slate-900">IELTS Band Progression Trajectory</h4>
               <p className="text-[10px] text-slate-400">Score evolution across consecutive practice sessions</p>
@@ -251,7 +265,7 @@ export const ProgressDashboardView: React.FC = () => {
           </div>
 
           {/* Weekly Practice Bar Chart */}
-          <div className="p-4 rounded-3xl border border-slate-200 bg-white shadow-2xs space-y-3">
+          <div className="p-4 rounded-3xl border border-slate-200 bg-white shadow-2xs space-y-3 min-w-0">
             <div>
               <h4 className="font-bold text-xs text-slate-900">Weekly Practice Minutes</h4>
               <p className="text-[10px] text-slate-400">Daily time spent speaking this week</p>

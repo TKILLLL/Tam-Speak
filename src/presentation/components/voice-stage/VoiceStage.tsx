@@ -6,16 +6,14 @@ import { LiveSpeechDetectionBar } from './LiveSpeechDetectionBar';
 import { useTamSpeakStore } from '../../store';
 import { Compass } from 'lucide-react';
 
-export const VoiceStage: React.FC = () => {
-  const {
-    orbState,
-    activeTopic,
-    activeTopicTitle,
-    activePart,
-    practiceMode,
-  } = useTamSpeakStore();
+export const VoiceStage: React.FC = React.memo(() => {
+  const orbState = useTamSpeakStore((s) => s.orbState);
+  const activeTopicTitle = useTamSpeakStore((s) => s.activeTopicTitle);
+  const activeTopicFallbackTitle = useTamSpeakStore((s) => s.activeTopic?.title);
+  const activePart = useTamSpeakStore((s) => s.activePart);
+  const practiceMode = useTamSpeakStore((s) => s.practiceMode);
 
-  const displayTitle = activeTopicTitle || activeTopic?.title || 'Part 1: Introduction & Interview';
+  const displayTitle = activeTopicTitle || activeTopicFallbackTitle || 'Part 1: Introduction & Interview';
   const rawPart = activePart || practiceMode || 'part1';
   const displayPart = String(rawPart).replace(/_/g, ' ');
 
@@ -50,4 +48,4 @@ export const VoiceStage: React.FC = () => {
       </div>
     </div>
   );
-};
+});
