@@ -20,6 +20,43 @@ import { UserStorageService } from '../../../infrastructure/security/UserStorage
 import { SensitiveDataRedactor } from '../../../infrastructure/security/SensitiveDataRedactor';
 import { SettingsStore } from '../../../infrastructure/security/SettingsStore';
 
+export const GEMINI_DIRECT_MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+export const GEMINI_PROXY_MODELS_URL = '/api/gemini/models';
+
+/**
+ * Pings Google Gemini /models directly first, falling back to the Vercel proxy
+ * only when the direct fetch fails with a non-AbortError network TypeError.
+ */
+export async function pingGeminiModelsEndpoint(
+  apiKey: string,
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<Response> {
+  const requestInit: RequestInit = {
+    headers: { 'X-goog-api-key': apiKey },
+    signal,
+  };
+  try {
+    return await fetchImpl(GEMINI_DIRECT_MODELS_URL, requestInit);
+  } catch (directErr: any) {
+    if (directErr?.name === 'AbortError' || !(directErr instanceof TypeError)) {
+      throw directErr;
+    }
+    return await fetchImpl(GEMINI_PROXY_MODELS_URL, requestInit);
+  }
+}
+
+/**
+ * Formats non-OK responses from the Gemini API key check, surfacing a clear
+ * Vietnamese explanation for Google's HTTP 400 geo-block error.
+ */
+export function formatGeminiTestErrorMessage(status: number, rawMsg: string): string {
+  if (status === 400 && /user location is not supported/i.test(rawMsg)) {
+    return 'Khu vực mạng / VPN hiện tại không được Google Gemini API hỗ trợ (lỗi vị trí địa lý, KHÔNG phải do API Key sai). Vui lòng tắt VPN bị chặn (như Hồng Kông) hoặc đổi sang mạng ở khu vực được hỗ trợ rồi thử lại.';
+  }
+  return `Lỗi (${status}): ${SensitiveDataRedactor.redactString(rawMsg)}`;
+}
+
 export const SettingsView: React.FC = () => {
   const {
     user,
@@ -152,19 +189,7 @@ export const SettingsView: React.FC = () => {
 
     setGeminiTestStatus({ state: 'testing', message: 'Đang gửi ping kiểm tra đến Google Gemini API qua Header X-goog-api-key...' });
     try {
-      let response: Response;
-      try {
-        response = await fetch('/api/gemini/models', {
-          headers: { 'X-goog-api-key': trimmedKey },
-          signal: controller.signal,
-        });
-      } catch (proxyErr: any) {
-        if (proxyErr?.name === 'AbortError') throw proxyErr;
-        response = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
-          headers: { 'X-goog-api-key': trimmedKey },
-          signal: controller.signal,
-        });
-      }
+      const response = await pingGeminiModelsEndpoint(trimmedKey, controller.signal);
 
       if (!isMountedRef.current || controller.signal.aborted) return;
 
@@ -189,7 +214,7 @@ export const SettingsView: React.FC = () => {
         const rawMsg = errorData?.error?.message || 'API Key không hợp lệ hoặc chưa được kích hoạt Generative Language API.';
         setGeminiTestStatus({
           state: 'invalid',
-          message: `Lỗi (${response.status}): ${SensitiveDataRedactor.redactString(rawMsg)}`,
+          message: formatGeminiTestErrorMessage(response.status, rawMsg),
         });
       }
     } catch (err: any) {

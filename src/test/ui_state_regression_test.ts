@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import 'fake-indexeddb/auto';
 
 // Lightweight browser global shim so store/UI helpers can be exercised under tsx/Node
 const memoryStorage = new Map<string, string>();
@@ -32,6 +33,12 @@ const { useTamSpeakStore } = await import('../presentation/store/useTamSpeakStor
 const { UserStorageService } = await import('../infrastructure/security/UserStorageService');
 const { computeWeeklyPracticeMinutes } = await import('../presentation/components/views/ProgressDashboardView');
 const { convertBandToCEFR, formatCEFRBadgeLabel } = await import('../presentation/components/right-panel/ScoringTab');
+const {
+  GEMINI_DIRECT_MODELS_URL,
+  GEMINI_PROXY_MODELS_URL,
+  pingGeminiModelsEndpoint,
+  formatGeminiTestErrorMessage,
+} = await import('../presentation/components/views/SettingsView');
 
 console.log('--- Running TamSpeak UI & State Regression Tests ---');
 
@@ -228,6 +235,91 @@ console.log('--- Running TamSpeak UI & State Regression Tests ---');
   assert.equal(formatCEFRBadgeLabel(8.0), 'C1 Advanced');
   assert.equal(convertBandToCEFR(8.5), 'c2');
   assert.equal(formatCEFRBadgeLabel(8.5), 'C2 Mastery');
+}
+
+// 7. SettingsView Gemini API key ping uses direct-first endpoint, TypeError-only proxy fallback, and clear geo-block message
+{
+  const controller = new AbortController();
+
+  // 7a. Direct fetch succeeds -> calls Google directly and never calls /api/gemini/models
+  const directCalls: Array<{ url: string; init?: RequestInit }> = [];
+  const okResp = new Response(JSON.stringify({ models: [] }), { status: 200 });
+  const directFetch: typeof fetch = async (input, init) => {
+    directCalls.push({ url: String(input), init });
+    return okResp;
+  };
+  const res1 = await pingGeminiModelsEndpoint('AIzaTestKey123', controller.signal, directFetch);
+  assert.equal(res1.status, 200);
+  assert.equal(directCalls.length, 1);
+  assert.equal(directCalls[0]?.url, GEMINI_DIRECT_MODELS_URL);
+  assert.equal((directCalls[0]?.init?.headers as Record<string, string>)['X-goog-api-key'], 'AIzaTestKey123');
+  assert.equal(directCalls[0]?.init?.signal, controller.signal);
+
+  // 7b. Direct fetch returns HTTP 400 -> does NOT fall back to /api/gemini/models
+  const http400Calls: string[] = [];
+  const http400Fetch: typeof fetch = async (input) => {
+    http400Calls.push(String(input));
+    return new Response(
+      JSON.stringify({ error: { message: 'User location is not supported for the API use.' } }),
+      { status: 400 }
+    );
+  };
+  const res400 = await pingGeminiModelsEndpoint('AIzaTestKey123', controller.signal, http400Fetch);
+  assert.equal(res400.status, 400);
+  assert.deepEqual(http400Calls, [GEMINI_DIRECT_MODELS_URL]);
+
+  // 7c. Direct fetch throws network TypeError -> falls back to /api/gemini/models with same headers and signal
+  const fallbackCalls: Array<{ url: string; init?: RequestInit }> = [];
+  const fallbackFetch: typeof fetch = async (input, init) => {
+    fallbackCalls.push({ url: String(input), init });
+    if (String(input) === GEMINI_DIRECT_MODELS_URL) {
+      throw new TypeError('Failed to fetch');
+    }
+    return new Response(JSON.stringify({ models: [] }), { status: 200 });
+  };
+  const resFallback = await pingGeminiModelsEndpoint('AIzaTestKey123', controller.signal, fallbackFetch);
+  assert.equal(resFallback.status, 200);
+  assert.equal(fallbackCalls.length, 2);
+  assert.equal(fallbackCalls[0]?.url, GEMINI_DIRECT_MODELS_URL);
+  assert.equal(fallbackCalls[1]?.url, GEMINI_PROXY_MODELS_URL);
+  assert.equal((fallbackCalls[1]?.init?.headers as Record<string, string>)['X-goog-api-key'], 'AIzaTestKey123');
+  assert.equal(fallbackCalls[1]?.init?.signal, controller.signal);
+
+  // 7d. Direct fetch throws AbortError or non-TypeError -> rethrows without falling back to /api/gemini/models
+  const abortCalls: string[] = [];
+  const abortFetch: typeof fetch = async (input) => {
+    abortCalls.push(String(input));
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  };
+  await assert.rejects(
+    () => pingGeminiModelsEndpoint('AIzaTestKey123', controller.signal, abortFetch),
+    (err: any) => err?.name === 'AbortError'
+  );
+  assert.deepEqual(abortCalls, [GEMINI_DIRECT_MODELS_URL]);
+
+  const nonTypeErrCalls: string[] = [];
+  const nonTypeErrFetch: typeof fetch = async (input) => {
+    nonTypeErrCalls.push(String(input));
+    throw new Error('Unexpected non-TypeError failure');
+  };
+  await assert.rejects(
+    () => pingGeminiModelsEndpoint('AIzaTestKey123', controller.signal, nonTypeErrFetch),
+    (err: any) => err?.message === 'Unexpected non-TypeError failure'
+  );
+  assert.deepEqual(nonTypeErrCalls, [GEMINI_DIRECT_MODELS_URL]);
+
+  // 7e. HTTP 400 location-unsupported formatting explains region/VPN and clarifies key is not invalid
+  const geoMsg = formatGeminiTestErrorMessage(400, 'User location is not supported for the API use.');
+  assert.match(geoMsg, /VPN|Khu vực mạng/i);
+  assert.match(geoMsg, /KHÔNG phải do API Key sai/i);
+  assert.equal(geoMsg.includes('Lỗi (400):'), false);
+
+  // 7f. Other HTTP errors preserve Lỗi (status) formatting and redact sensitive keys
+  const invalidKeyMsg = formatGeminiTestErrorMessage(401, 'Invalid key AIzaSySecretKeyValue123456789012345');
+  assert.match(invalidKeyMsg, /^Lỗi \(401\): /);
+  assert.equal(invalidKeyMsg.includes('AIzaSySecretKeyValue123456789012345'), false);
 }
 
 console.log('ALL UI & STATE REGRESSION TESTS PASSED!');
