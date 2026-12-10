@@ -213,7 +213,8 @@ export const QuickStartTab: React.FC = React.memo(() => {
     const title = topicTitle || preset.title;
     const mode = preset.mode;
 
-    const topicId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `topic-${Date.now()}`;
+    const uiTopicId = preset.isCustom ? preset.id : `preset-${preset.id}-${Date.now()}`;
+    const persistedTopicId = preset.isCustom ? preset.id : null;
     const sessionId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `sess-${Date.now()}`;
     const userId = user?.id || 'guest-user';
 
@@ -242,7 +243,7 @@ export const QuickStartTab: React.FC = React.memo(() => {
     const userRole = preset.userRole || 'Speaking Candidate';
 
     setActiveTopic({
-      id: topicId,
+      id: uiTopicId,
       userId,
       title,
       description: preset.description,
@@ -260,7 +261,7 @@ export const QuickStartTab: React.FC = React.memo(() => {
     setActiveSession({
       id: sessionId,
       userId,
-      topicId,
+      topicId: persistedTopicId,
       mode,
       status: 'recording',
       durationSeconds: 0,
@@ -278,7 +279,7 @@ export const QuickStartTab: React.FC = React.memo(() => {
     });
 
     try {
-      const newSession = PracticeSession.create({ id: sessionId, userId, mode, topicId });
+      const newSession = PracticeSession.create({ id: sessionId, userId, mode, topicId: persistedTopicId });
       newSession.startRecording();
       void container.sessionRepository.save(newSession).catch((err) => console.warn('Session save notice:', err));
     } catch (err) {

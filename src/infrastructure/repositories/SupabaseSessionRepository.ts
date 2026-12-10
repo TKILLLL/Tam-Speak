@@ -202,6 +202,42 @@ export class SupabaseSessionRepository implements ISessionRepository {
     return [...sessions];
   }
 
+  private isTopicForeignKeyViolation(
+    error: { code?: string; message?: string; details?: string } | null | undefined
+  ): boolean {
+    if (!error) return false;
+    if (error.code === '23503') return true;
+    return /foreign key|topic_id|practice_sessions_topic_id_fkey/i.test(
+      `${error.message || ''} ${error.details || ''}`
+    );
+  }
+
+  private async upsertSessionRow(row: PracticeSessionRow, label: 'sync' | 'update'): Promise<void> {
+    const { error } = await this.client
+      .from('practice_sessions')
+      .upsert(row, { onConflict: 'id' });
+
+    if (!error) return;
+
+    if (row.topic_id !== null && this.isTopicForeignKeyViolation(error)) {
+      const { error: retryError } = await this.client
+        .from('practice_sessions')
+        .upsert({ ...row, topic_id: null }, { onConflict: 'id' });
+      if (retryError) {
+        console.warn(
+          `Supabase practice_sessions ${label} failed:`,
+          SensitiveDataRedactor.redactString(retryError.message)
+        );
+      }
+      return;
+    }
+
+    console.warn(
+      `Supabase practice_sessions ${label} failed:`,
+      SensitiveDataRedactor.redactString(error.message)
+    );
+  }
+
   public async save(session: PracticeSession): Promise<void> {
     this.inMemorySessions.set(session.id, session);
     this.persistToLocalStorage(session.userId);
@@ -210,15 +246,7 @@ export class SupabaseSessionRepository implements ISessionRepository {
     if (isSupabaseConfigured() && this.isValidUUID(session.id) && this.isValidUUID(session.userId)) {
       try {
         const row = this.mapToRow(session);
-        const { error } = await this.client
-          .from('practice_sessions')
-          .upsert(row, { onConflict: 'id' });
-        if (error) {
-          console.warn(
-            'Supabase practice_sessions sync failed:',
-            SensitiveDataRedactor.redactString(error.message)
-          );
-        }
+        await this.upsertSessionRow(row, 'sync');
       } catch (err) {
         console.warn('Supabase practice_sessions sync error:', err);
       } finally {
@@ -235,15 +263,7 @@ export class SupabaseSessionRepository implements ISessionRepository {
     if (isSupabaseConfigured() && this.isValidUUID(session.id) && this.isValidUUID(session.userId)) {
       try {
         const row = this.mapToRow(session);
-        const { error } = await this.client
-          .from('practice_sessions')
-          .upsert(row, { onConflict: 'id' });
-        if (error) {
-          console.warn(
-            'Supabase practice_sessions update failed:',
-            SensitiveDataRedactor.redactString(error.message)
-          );
-        }
+        await this.upsertSessionRow(row, 'update');
       } catch (err) {
         console.warn('Supabase practice_sessions update error:', err);
       } finally {

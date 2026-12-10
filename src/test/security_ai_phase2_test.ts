@@ -831,6 +831,86 @@ async function runPhase2Tests(): Promise<void> {
       Date.now = origDateNow;
     }
 
+    // 9b-ii. SupabaseSessionRepository topic_id FK safety & 23503 retry fallback
+    const upsertedRows: Array<{ topic_id: string | null }> = [];
+    let failNextWithFk23503 = false;
+    const fkMockSupabase = {
+      from: (table: string) => ({
+        upsert: async (row: { topic_id: string | null }) => {
+          assert(table === 'practice_sessions', `Expected practice_sessions upsert, got ${table}`);
+          upsertedRows.push({ topic_id: row.topic_id });
+          if (failNextWithFk23503) {
+            failNextWithFk23503 = false;
+            return {
+              error: {
+                code: '23503',
+                message: 'insert or update on table "practice_sessions" violates foreign key constraint "practice_sessions_topic_id_fkey"',
+                details: `Key (topic_id)=(${row.topic_id}) is not present in table "custom_topics".`,
+              },
+            };
+          }
+          return { error: null };
+        },
+      }),
+    } as any;
+
+    const fkSessionRepo = new SupabaseSessionRepository(fkMockSupabase);
+    const presetSession = PracticeSession.create({
+      id: '550e8400-e29b-41d4-a716-446655440021',
+      userId: uid,
+      mode: 'ielts_part1',
+      topicId: 'preset-hometown-1700000000000',
+    });
+    await fkSessionRepo.save(presetSession);
+    assert(
+      upsertedRows.length === 1 && upsertedRows[0]!.topic_id === null,
+      'Non-UUID preset-... topicId maps to topic_id: null on initial upsert'
+    );
+
+    const origConsoleWarn = console.warn;
+    const warnCalls: unknown[][] = [];
+    console.warn = (...args: unknown[]) => {
+      warnCalls.push(args);
+    };
+    try {
+      const missingFkTopicId = '550e8400-e29b-41d4-a716-446655440098';
+
+      upsertedRows.length = 0;
+      failNextWithFk23503 = true;
+      const saveFkSession = PracticeSession.create({
+        id: '550e8400-e29b-41d4-a716-446655440022',
+        userId: uid,
+        mode: 'custom_roleplay',
+        topicId: missingFkTopicId,
+      });
+      await fkSessionRepo.save(saveFkSession);
+      assert(
+        upsertedRows.length === 2 &&
+          upsertedRows[0]!.topic_id === missingFkTopicId &&
+          upsertedRows[1]!.topic_id === null,
+        'save() retries once with topic_id: null on Postgres 23503 FK error'
+      );
+
+      upsertedRows.length = 0;
+      failNextWithFk23503 = true;
+      const updateFkSession = PracticeSession.create({
+        id: '550e8400-e29b-41d4-a716-446655440023',
+        userId: uid,
+        mode: 'custom_roleplay',
+        topicId: missingFkTopicId,
+      });
+      await fkSessionRepo.update(updateFkSession);
+      assert(
+        upsertedRows.length === 2 &&
+          upsertedRows[0]!.topic_id === missingFkTopicId &&
+          upsertedRows[1]!.topic_id === null,
+        'update() retries once with topic_id: null on Postgres 23503 FK error'
+      );
+      assert(warnCalls.length === 0, 'Successful 23503 fallback retry does not log warnings');
+    } finally {
+      console.warn = origConsoleWarn;
+    }
+
     // 9c. SupabaseTopicRepository dedup + cache + invalidation
     const topicRepoOnline = new SupabaseTopicRepository(mockSupabase);
     await Promise.all([
