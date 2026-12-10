@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Mic, Radio, Square, RotateCcw, Eye, EyeOff } from 'lucide-react';
+import { Mic, Radio, Square, RotateCcw, Eye, EyeOff, Send } from 'lucide-react';
 import { useTamSpeakStore } from '../../store';
 import { useAudioAnalyzer } from '../../../infrastructure/audio/useAudioAnalyzer';
 import { container } from '../../../di/DIContainer';
@@ -16,7 +16,6 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
   const activeTopic = useTamSpeakStore((s) => s.activeTopic);
   const setActiveTopic = useTamSpeakStore((s) => s.setActiveTopic);
   const activeTopicTitle = useTamSpeakStore((s) => s.activeTopicTitle);
-  const activePart = useTamSpeakStore((s) => s.activePart);
   const setActivePart = useTamSpeakStore((s) => s.setActivePart);
   const activeSession = useTamSpeakStore((s) => s.activeSession);
   const setActiveSession = useTamSpeakStore((s) => s.setActiveSession);
@@ -38,6 +37,7 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
   const orbState = useTamSpeakStore((s) => s.orbState);
 
   const [isHolding, setIsHolding] = useState(false);
+  const [textInput, setTextInput] = useState('');
   const audioAnalyzer = useAudioAnalyzer();
   const transcriptBufferRef = useRef('');
   const isHoldingRef = useRef(false);
@@ -67,6 +67,76 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
       }, 2000);
     }
   }, []);
+
+  const ensureSessionInitialized = useCallback(async (shouldContinue?: () => boolean): Promise<boolean> => {
+    const storeState = useTamSpeakStore.getState();
+    const currentTopic = storeState.activeTopic;
+    const currentSession = storeState.activeSession;
+    const currentUser = storeState.user;
+    const currentUserId = currentUser?.id || 'guest-user';
+
+    let resolvedTopicId: string | null = currentTopic?.id ?? null;
+    if (!currentTopic) {
+      const uiTopicId = `preset-auto-${Date.now()}`;
+      setActiveTopic({
+        id: uiTopicId,
+        userId: currentUserId,
+        title: 'AI-selected speaking topic',
+        description: '',
+        contextPrompt: '',
+        aiRole: 'IELTS Speaking Examiner',
+        userRole: 'Speaking Candidate',
+        targetKeywords: [],
+        targetLevel: 'b2',
+        isPublic: false,
+        createdAt: new Date().toISOString(),
+      });
+      resolvedTopicId = null;
+    } else if (currentTopic.id.startsWith('preset-')) {
+      resolvedTopicId = null;
+    }
+
+    if (!currentSession) {
+      const newSessionId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `session-${Date.now()}`;
+      const newSession = PracticeSession.create({
+        id: newSessionId,
+        userId: currentUserId,
+        mode: 'daily_conversation',
+        topicId: resolvedTopicId,
+      });
+      newSession.startRecording();
+      try {
+        await container.sessionRepository.save(newSession);
+      } catch (err) {
+        console.warn('Session save local fallback:', err);
+      }
+      if (shouldContinue && !shouldContinue()) {
+        return false;
+      }
+
+      setActiveSession({
+        id: newSessionId,
+        userId: currentUserId,
+        topicId: resolvedTopicId,
+        mode: 'daily_conversation',
+        status: 'recording',
+        durationSeconds: 0,
+        overallScore: null,
+        pronunciationScore: null,
+        fluencyScore: null,
+        lexicalScore: null,
+        grammarScore: null,
+        wordsPerMinute: 0,
+        hesitationCount: 0,
+        transcriptDialogue: [],
+        detailedFeedback: null,
+        aiProviderUsed: null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    return true;
+  }, [setActiveSession, setActiveTopic]);
 
   const startVoiceInput = useCallback(async () => {
     if (isHoldingRef.current) return;
@@ -99,66 +169,12 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
     }
     container.speechTTSEngine.stop();
 
-    // 1. Zero Learning Curve: Auto-pick starter topic if none selected
-    let currentSessionId = activeSession?.id;
-    let currentTopicId = activeTopic?.id;
-    const currentUserId = user?.id || 'guest-user';
-
-    if (!activeTopic) {
-      currentTopicId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `topic-${Date.now()}`;
-      setActiveTopic({
-        id: currentTopicId,
-        userId: currentUserId,
-        title: 'AI-selected speaking topic',
-        description: '',
-        contextPrompt: '',
-        aiRole: 'IELTS Speaking Examiner',
-        userRole: 'Speaking Candidate',
-        targetKeywords: [],
-        targetLevel: 'b2',
-        isPublic: false,
-        createdAt: new Date().toISOString(),
-      });
-    }
-
-    // 2. Initialize PracticeSession if not active
-    if (!currentSessionId) {
-      currentSessionId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `session-${Date.now()}`;
-      const newSession = PracticeSession.create({
-        id: currentSessionId,
-        userId: currentUserId,
-        mode: 'daily_conversation',
-        topicId: currentTopicId || null,
-      });
-      newSession.startRecording();
-      try {
-        await container.sessionRepository.save(newSession);
-      } catch (err) {
-        console.warn('Session save local fallback:', err);
-      }
-      if (!isHoldingRef.current || !isMountedRef.current || startToken !== micStartTokenRef.current) {
-        return;
-      }
-
-      setActiveSession({
-        id: currentSessionId,
-        userId: currentUserId,
-        topicId: currentTopicId || null,
-        mode: 'daily_conversation',
-        status: 'recording',
-        durationSeconds: 0,
-        overallScore: null,
-        pronunciationScore: null,
-        fluencyScore: null,
-        lexicalScore: null,
-        grammarScore: null,
-        wordsPerMinute: 0,
-        hesitationCount: 0,
-        transcriptDialogue: [],
-        detailedFeedback: null,
-        aiProviderUsed: null,
-        createdAt: new Date().toISOString(),
-      });
+    // 1-2. Auto-pick starter topic and initialize PracticeSession if needed
+    const sessionReady = await ensureSessionInitialized(
+      () => isHoldingRef.current && isMountedRef.current && startToken === micStartTokenRef.current
+    );
+    if (!sessionReady) {
+      return;
     }
 
     try {
@@ -216,7 +232,202 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
         alert('Microphone permission was denied. Please allow microphone access in your browser settings to practice speaking.');
       }
     }
-  }, [activeSession, activeTopic, audioAnalyzer, openAuthModal, scheduleVadSilenceSubmit, setActiveSession, setActiveTopic, setLiveSpeechTranscript, setOrbState, setRightPanelTab, user]);
+  }, [activeSession, audioAnalyzer, ensureSessionInitialized, openAuthModal, scheduleVadSilenceSubmit, setLiveSpeechTranscript, setOrbState, setRightPanelTab, user]);
+
+  const submitTurnToExaminer = useCallback(async (
+    spokenTranscript: string,
+    meta?: {
+      audioBlob?: Blob;
+      recordingId?: string;
+      audioUrl?: string;
+      durationSeconds?: number;
+      hesitationsCount?: number;
+      hesitationMarkers?: Array<{ startSeconds: number; endSeconds: number; durationSeconds: number }>;
+      wpm?: number;
+    }
+  ) => {
+    const storeSnapshot = useTamSpeakStore.getState();
+    const topicName = storeSnapshot.activeTopicTitle || storeSnapshot.activeTopic?.title || 'Daily Conversation';
+    const promptToEvaluate = storeSnapshot.currentExaminerPrompt || storeSnapshot.lastAIMessage || 'Introduce yourself';
+    const currentPart = storeSnapshot.activePart;
+    const durationSeconds = meta?.durationSeconds ?? 0;
+    const guestTrialTurn = !user ? incrementGuestTrialTurns() : null;
+
+    // 4. Optimistic UI: Append User Dialogue Turn immediately (0ms latency feedback)
+    const userTurnId = `turn-user-${Date.now()}`;
+    const userTurn: DialogueTurn = {
+      id: userTurnId,
+      speaker: 'user',
+      text: spokenTranscript,
+      timestampSeconds: Math.round(durationSeconds),
+      audioBlobId: meta?.recordingId,
+      audioUrl: meta?.audioUrl,
+      actualDurationSeconds: meta?.durationSeconds,
+      hesitationsDetected: meta?.hesitationsCount ?? 0,
+      hesitationMarkers: meta?.hesitationMarkers ?? [],
+      wpm: meta?.wpm ?? 0,
+      mistakes: [],
+    };
+    addDialogueTurn(userTurn);
+
+    // 5. Plan next question dynamically using AI (zero static question bank data)
+    let plannedNextQuestion = '';
+    let shouldAutoTriggerScoring = false;
+
+    const currentMock = storeSnapshot.mockTestProgress;
+    if (currentMock) {
+      if (currentMock.currentPart === 1) {
+        const nextIdx = currentMock.questionIndex + 1;
+        if (nextIdx < 3) {
+          setMockTestProgress({ ...currentMock, questionIndex: nextIdx });
+        } else {
+          setActivePart('part2');
+          setMockTestProgress({ ...currentMock, currentPart: 2, questionIndex: 0 });
+          plannedNextQuestion = '';
+        }
+      } else if (currentMock.currentPart === 2) {
+        setActivePart('part3');
+        setMockTestProgress({ ...currentMock, currentPart: 3, questionIndex: 0 });
+        plannedNextQuestion = '';
+      } else if (currentMock.currentPart === 3) {
+        const nextIdx = currentMock.questionIndex + 1;
+        if (nextIdx < 3) {
+          setMockTestProgress({ ...currentMock, questionIndex: nextIdx });
+        } else {
+          plannedNextQuestion = '';
+          shouldAutoTriggerScoring = true;
+          setMockTestProgress(null);
+        }
+      }
+    }
+
+    // 6. Network Race Condition Guard: Track current turn session ID & abort previous in-flight requests
+    const turnSessionId = currentSessionIdRef.current;
+    if (activeAbortControllerRef.current) {
+      activeAbortControllerRef.current.abort();
+    }
+    const abortController = new AbortController();
+    activeAbortControllerRef.current = abortController;
+
+    // 7. Call real Gemini AI Examiner Turn Evaluation
+    try {
+      const turnResult = await aiService.generateExaminerTurn({
+        topicTitle: topicName,
+        currentQuestion: promptToEvaluate,
+        userAnswer: spokenTranscript,
+        audioBlob: meta?.audioBlob,
+        nextPlannedQuestion: plannedNextQuestion || undefined,
+        isFullMock: Boolean(currentMock),
+        partName: currentPart,
+        signal: abortController.signal,
+      });
+
+      // Async Race Condition Check: If aborted, switched topic, or unmounted while AI was formulating response, drop result safely
+      if (abortController.signal.aborted || turnSessionId !== currentSessionIdRef.current || !isMountedRef.current) {
+        return;
+      }
+
+      // Save any phonetic mistakes identified by AI into Pronunciation Lab
+      const detectedMistakes: Array<{
+        word: string;
+        reason: string;
+        ipa: string;
+        suggestedAlternative: string;
+      }> = [];
+
+      if (Array.isArray(turnResult.mistakes) && turnResult.mistakes.length > 0) {
+        turnResult.mistakes.forEach((m) => {
+          if (!m || typeof m.word !== 'string' || !m.word.trim()) return;
+          if (!detectedMistakes.some((d) => d.word.toLowerCase() === m.word.toLowerCase())) {
+            detectedMistakes.push({
+              word: m.word,
+              ipa: m.ipa || '',
+              reason: m.reason || '',
+              suggestedAlternative: m.suggestedAlternative || '',
+            });
+            addPronunciationMistake({
+              word: m.word,
+              ipa: m.ipa || '',
+              contextSentence: spokenTranscript,
+              errorReason: m.reason || '',
+              suggestedAlternative: m.suggestedAlternative || '',
+              topicTitle: topicName,
+            });
+          }
+        });
+      }
+
+      // Update the user turn with mistakes, inferredIntendedSentence, and suggestedUpgrade
+      updateDialogueTurn(userTurnId, {
+        mistakes: detectedMistakes,
+        inferredIntendedSentence: turnResult.inferredIntendedSentence || undefined,
+        suggestedUpgrade: turnResult.suggestedUpgrade || undefined,
+      });
+
+      // 8. Append AI Dialogue Turn to Session Store
+      const replyText = [turnResult.feedbackTransition, turnResult.nextQuestion].filter(Boolean).join(' ').trim();
+      if (!replyText) {
+        throw new Error('Gemini returned no examiner response.');
+      }
+      const aiTurn: DialogueTurn = {
+        id: `turn-ai-${Date.now()}`,
+        speaker: 'ai',
+        text: replyText,
+        timestampSeconds: Math.round(durationSeconds) + 2,
+      };
+      addDialogueTurn(aiTurn);
+
+      // 9. Update UI & Controls
+      setLastAIMessage(replyText);
+      setCurrentExaminerPrompt(turnResult.nextQuestion);
+      setOrbState('speaking');
+
+      if (shouldAutoTriggerScoring) {
+        setRightPanelTab('scoring');
+      } else {
+        setRightPanelTab('qna');
+      }
+
+      // 10. Speak AI reply via TTS
+      container.speechTTSEngine.speak(replyText, {
+        onEnd: () => {
+          if (isMountedRef.current) setOrbState('idle');
+        },
+        onError: () => {
+          if (isMountedRef.current) setOrbState('idle');
+        },
+      });
+      if (guestTrialTurn !== null && guestTrialTurn >= 4) {
+        openAuthModal('signup', true);
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || turnSessionId !== currentSessionIdRef.current || !isMountedRef.current) {
+        return;
+      }
+      console.error('AI examiner turn error:', err);
+      setOrbState('idle');
+      const errorMsg =
+        (err as Error).message ||
+        'Lỗi kết nối AI. Vui lòng kiểm tra API Key trong mục Settings.';
+      setLastAIMessage(`[Lỗi kết nối AI] ${errorMsg}`);
+      if (guestTrialTurn !== null && guestTrialTurn >= 4) {
+        openAuthModal('signup', true);
+      }
+    }
+  }, [
+    addDialogueTurn,
+    addPronunciationMistake,
+    incrementGuestTrialTurns,
+    openAuthModal,
+    setActivePart,
+    setCurrentExaminerPrompt,
+    setLastAIMessage,
+    setMockTestProgress,
+    setOrbState,
+    setRightPanelTab,
+    updateDialogueTurn,
+    user,
+  ]);
 
   const stopVoiceInput = useCallback(async () => {
     if (!isHoldingRef.current) return;
@@ -289,188 +500,87 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
         : 0
     );
     const audioUrl = URL.createObjectURL(recResult.blob);
-    const guestTrialTurn = !user ? incrementGuestTrialTurns() : null;
 
-    // 4. Optimistic UI: Append User Dialogue Turn immediately (0ms latency feedback)
-    const userTurnId = `turn-user-${Date.now()}`;
-    const userTurn: DialogueTurn = {
-      id: userTurnId,
-      speaker: 'user',
-      text: spokenTranscript,
-      timestampSeconds: Math.round(actualDurationSeconds),
-      audioBlobId: recResult.recordingId,
+    await submitTurnToExaminer(spokenTranscript, {
+      audioBlob: recResult.blob,
+      recordingId: recResult.recordingId,
       audioUrl,
-      actualDurationSeconds,
-      hesitationsDetected: analyzerStats.hesitations.length,
+      durationSeconds: actualDurationSeconds,
+      hesitationsCount: analyzerStats.hesitations.length,
       hesitationMarkers: analyzerStats.hesitations,
       wpm: resolvedWpm,
-      mistakes: [],
-    };
-    addDialogueTurn(userTurn);
-
-    // 5. Plan next question dynamically using AI (zero static question bank data)
-    let plannedNextQuestion = '';
-    let shouldAutoTriggerScoring = false;
-
-    const currentMock = useTamSpeakStore.getState().mockTestProgress;
-    if (currentMock) {
-      if (currentMock.currentPart === 1) {
-        const nextIdx = currentMock.questionIndex + 1;
-        if (nextIdx < 3) {
-          setMockTestProgress({ ...currentMock, questionIndex: nextIdx });
-        } else {
-          setActivePart('part2');
-          setMockTestProgress({ ...currentMock, currentPart: 2, questionIndex: 0 });
-          plannedNextQuestion = '';
-        }
-      } else if (currentMock.currentPart === 2) {
-        setActivePart('part3');
-        setMockTestProgress({ ...currentMock, currentPart: 3, questionIndex: 0 });
-        plannedNextQuestion = '';
-      } else if (currentMock.currentPart === 3) {
-        const nextIdx = currentMock.questionIndex + 1;
-        if (nextIdx < 3) {
-          setMockTestProgress({ ...currentMock, questionIndex: nextIdx });
-        } else {
-          plannedNextQuestion = '';
-          shouldAutoTriggerScoring = true;
-          setMockTestProgress(null);
-        }
-      }
-    }
-
-    // 6. Network Race Condition Guard: Track current turn session ID & abort previous in-flight requests
-    const turnSessionId = currentSessionIdRef.current;
-    if (activeAbortControllerRef.current) {
-      activeAbortControllerRef.current.abort();
-    }
-    const abortController = new AbortController();
-    activeAbortControllerRef.current = abortController;
-
-    // 7. Call real Gemini AI Examiner Turn Evaluation
-    try {
-      const turnResult = await aiService.generateExaminerTurn({
-        topicTitle: topicName,
-        currentQuestion: promptToEvaluate,
-        userAnswer: spokenTranscript,
-        audioBlob: recResult.blob,
-        nextPlannedQuestion: plannedNextQuestion || undefined,
-        isFullMock: Boolean(currentMock),
-        partName: activePart,
-        signal: abortController.signal,
-      });
-
-      // Async Race Condition Check: If aborted, switched topic, or unmounted while AI was formulating response, drop result safely
-      if (abortController.signal.aborted || turnSessionId !== currentSessionIdRef.current || !isMountedRef.current) {
-        return;
-      }
-
-      // Save any phonetic mistakes identified by AI into Pronunciation Lab
-      const detectedMistakes: Array<{
-        word: string;
-        reason: string;
-        ipa: string;
-        suggestedAlternative: string;
-      }> = [];
-
-      if (Array.isArray(turnResult.mistakes) && turnResult.mistakes.length > 0) {
-        turnResult.mistakes.forEach((m) => {
-          if (!m || typeof m.word !== 'string' || !m.word.trim()) return;
-          if (!detectedMistakes.some((d) => d.word.toLowerCase() === m.word.toLowerCase())) {
-            detectedMistakes.push({
-              word: m.word,
-              ipa: m.ipa || '',
-              reason: m.reason || '',
-              suggestedAlternative: m.suggestedAlternative || '',
-            });
-            addPronunciationMistake({
-              word: m.word,
-              ipa: m.ipa || '',
-              contextSentence: spokenTranscript,
-              errorReason: m.reason || '',
-              suggestedAlternative: m.suggestedAlternative || '',
-              topicTitle: topicName,
-            });
-          }
-        });
-      }
-
-      // Update the user turn with mistakes, inferredIntendedSentence, and suggestedUpgrade
-      updateDialogueTurn(userTurnId, {
-        mistakes: detectedMistakes,
-        inferredIntendedSentence: turnResult.inferredIntendedSentence || undefined,
-        suggestedUpgrade: turnResult.suggestedUpgrade || undefined,
-      });
-
-      // 8. Append AI Dialogue Turn to Session Store
-      const replyText = [turnResult.feedbackTransition, turnResult.nextQuestion].filter(Boolean).join(' ').trim();
-      if (!replyText) {
-        throw new Error('Gemini returned no examiner response.');
-      }
-      const aiTurn: DialogueTurn = {
-        id: `turn-ai-${Date.now()}`,
-        speaker: 'ai',
-        text: replyText,
-        timestampSeconds: Math.round(analyzerStats.durationSeconds) + 2,
-      };
-      addDialogueTurn(aiTurn);
-
-      // 9. Update UI & Controls
-      setLastAIMessage(replyText);
-      setCurrentExaminerPrompt(turnResult.nextQuestion);
-      setOrbState('speaking');
-
-      if (shouldAutoTriggerScoring) {
-        setRightPanelTab('scoring');
-      } else {
-        setRightPanelTab('qna');
-      }
-
-      // 10. Speak AI reply via TTS
-      container.speechTTSEngine.speak(replyText, {
-        onEnd: () => {
-          if (isMountedRef.current) setOrbState('idle');
-        },
-        onError: () => {
-          if (isMountedRef.current) setOrbState('idle');
-        },
-      });
-      if (guestTrialTurn !== null && guestTrialTurn >= 4) {
-        openAuthModal('signup', true);
-      }
-    } catch (err) {
-      if (abortController.signal.aborted || turnSessionId !== currentSessionIdRef.current || !isMountedRef.current) {
-        return;
-      }
-      console.error('AI examiner turn error:', err);
-      setOrbState('idle');
-      const errorMsg =
-        (err as Error).message ||
-        'Lỗi kết nối AI. Vui lòng kiểm tra API Key trong mục Settings.';
-      setLastAIMessage(`[Lỗi kết nối AI] ${errorMsg}`);
-      if (guestTrialTurn !== null && guestTrialTurn >= 4) {
-        openAuthModal('signup', true);
-      }
-    }
+    });
   }, [
-    activePart,
     activeSession,
     activeTopic,
     activeTopicTitle,
-    addDialogueTurn,
-    updateDialogueTurn,
-    addPronunciationMistake,
     audioAnalyzer,
     currentExaminerPrompt,
     lastAIMessage,
-    setActivePart,
-    setCurrentExaminerPrompt,
     setLastAIMessage,
-    setMockTestProgress,
-    incrementGuestTrialTurns,
+    setLiveSpeechTranscript,
+    setOrbState,
+    submitTurnToExaminer,
+    user,
+  ]);
+
+  const handleTextSubmit = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = textInput.trim();
+    if (!trimmed || orbState === 'thinking') return;
+    if (!user && !activeSession) {
+      setRightPanelTab('quick_start');
+      return;
+    }
+    if (!user && useTamSpeakStore.getState().guestTrialTurns >= 4) {
+      openAuthModal('signup', true);
+      return;
+    }
+
+    if (isHoldingRef.current) {
+      isHoldingRef.current = false;
+      micStartTokenRef.current += 1;
+      if (vadSilenceTimerRef.current) {
+        clearTimeout(vadSilenceTimerRef.current);
+        vadSilenceTimerRef.current = null;
+      }
+      setIsHolding(false);
+      container.speechSTTEngine.stop();
+      container.speechSTTEngine.abort();
+      container.audioRecorderEngine.cancel();
+      audioAnalyzer.stopAnalyzing(0);
+      setLiveSpeechTranscript('');
+    }
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // noop
+      }
+    }
+    container.speechTTSEngine.stop();
+
+    setTextInput('');
+    setOrbState('thinking');
+
+    const sessionReady = await ensureSessionInitialized(() => isMountedRef.current);
+    if (!sessionReady || !isMountedRef.current) {
+      return;
+    }
+
+    await submitTurnToExaminer(trimmed);
+  }, [
+    activeSession,
+    audioAnalyzer,
+    ensureSessionInitialized,
     openAuthModal,
+    orbState,
+    setLiveSpeechTranscript,
     setOrbState,
     setRightPanelTab,
+    submitTurnToExaminer,
+    textInput,
     user,
   ]);
 
@@ -633,7 +743,7 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
   };
 
   return (
-    <div className="flex flex-col items-center gap-2.5 sm:gap-3 mt-3 sm:mt-6 select-none w-full max-w-xl mx-auto px-2">
+    <div className="flex flex-col items-center gap-1.5 sm:gap-2 mt-0 select-none w-full max-w-xl mx-auto px-1 sm:px-2">
       {/* Primary Recording Control Row */}
       <div className="flex items-center gap-2 sm:gap-3 w-full justify-center">
         {/* Toggle 1-Click Recording Button (Tap once to talk, tap again to finish) */}
@@ -641,7 +751,7 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
           type="button"
           onClick={isHolding ? stopVoiceInput : startVoiceInput}
           title={isHolding ? 'Bấm để hoàn thành và gửi câu trả lời' : 'Bấm 1 lần để mở ghi âm, bấm lần nữa để gửi'}
-          className={`flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 sm:px-6 py-3.5 sm:py-4 rounded-2xl font-bold text-xs tracking-wide transition-all shadow-md active-press border cursor-pointer ${
+          className={`flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 sm:px-6 py-2.5 sm:py-3 rounded-2xl font-bold text-xs tracking-wide transition-all shadow-md active-press border cursor-pointer ${
             isHolding
               ? 'bg-red-500 hover:bg-red-600 text-white border-red-400 ring-4 ring-red-400/20 shadow-lg animate-pulse'
               : 'bg-teal-600 hover:bg-teal-700 text-white border-teal-500 hover:shadow-lg'
@@ -687,7 +797,7 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
             void stopVoiceInput();
           }}
           onContextMenu={(event) => event.preventDefault()}
-          className={`touch-none select-none [-webkit-touch-callout:none] [-webkit-user-select:none] flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 sm:px-8 py-3.5 sm:py-4 rounded-2xl font-bold text-xs tracking-wide transition-all shadow-md active-press border ${
+          className={`touch-none select-none [-webkit-touch-callout:none] [-webkit-user-select:none] flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 sm:px-8 py-2.5 sm:py-3 rounded-2xl font-bold text-xs tracking-wide transition-all shadow-md active-press border ${
             isHolding
               ? 'bg-gradient-to-r from-teal-500 to-cyan-500 text-white border-teal-400 ring-4 ring-teal-400/20 shadow-lg'
               : 'bg-gradient-to-b from-white to-slate-100 hover:to-slate-200 text-slate-800 border-slate-300 hover:shadow-lg'
@@ -716,7 +826,7 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
           type="button"
           onClick={toggleAutoVad}
           title="Auto Voice Activity Detection (Hands-Free Mode)"
-          className={`flex items-center justify-center gap-1.5 px-3 py-3.5 sm:py-4 rounded-2xl border text-xs font-semibold transition-all active-press ${
+          className={`flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-3 rounded-2xl border text-xs font-semibold transition-all active-press ${
             isAutoVadEnabled
               ? 'bg-teal-50 border-teal-300 text-teal-800 ring-2 ring-teal-400/20'
               : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
@@ -726,6 +836,27 @@ export const HoldSpaceToTalk: React.FC = React.memo(() => {
           <span className="hidden sm:inline">VAD</span>
         </button>
       </div>
+
+      {/* Text Chat Input Fallback */}
+      <form onSubmit={handleTextSubmit} className="flex items-center gap-1.5 sm:gap-2 w-full">
+        <input
+          type="text"
+          value={textInput}
+          onChange={(e) => setTextInput(e.target.value)}
+          disabled={orbState === 'thinking'}
+          placeholder="Hoặc nhập câu trả lời bằng văn bản..."
+          aria-label="Nhập câu trả lời bằng văn bản"
+          className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-teal-500/30 focus:border-teal-500 disabled:opacity-60"
+        />
+        <button
+          type="submit"
+          disabled={!textInput.trim() || orbState === 'thinking'}
+          className="shrink-0 flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-bold shadow-2xs transition-all active-press"
+        >
+          <Send className="w-3.5 h-3.5" />
+          <span>Gửi</span>
+        </button>
+      </form>
 
       {/* Quick Action Helpers & Mobile Replay/Hide Bar */}
       <div className="flex items-center justify-center gap-3 text-[11px] text-slate-500 flex-wrap">

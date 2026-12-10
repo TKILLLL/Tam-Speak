@@ -41,12 +41,12 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = React.m
   }, [orbState]);
 
   return (
-    <div className="relative flex items-center justify-center w-64 h-64 select-none my-4">
+    <div className="relative flex items-center justify-center w-28 h-28 sm:w-48 sm:h-48 md:w-56 md:h-56 select-none my-1 sm:my-3 mb-5 sm:mb-7">
       {/* Outer Glow Halo */}
       <div
         ref={haloRef}
         style={{ willChange: 'transform, opacity', filter: 'blur(25px)' }}
-        className="absolute w-48 h-48 rounded-full bg-gradient-to-tr from-teal-500 via-cyan-400 to-sky-300 pointer-events-none transition-transform duration-75"
+        className="absolute w-24 h-24 sm:w-40 sm:h-40 md:w-48 md:h-48 rounded-full bg-gradient-to-tr from-teal-500 via-cyan-400 to-sky-300 pointer-events-none transition-transform duration-75"
       >
         <motion.div
           animate={
@@ -70,7 +70,7 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = React.m
         <motion.div
           animate={{ scale: [1, 1.6], opacity: [0.6, 0] }}
           transition={{ repeat: Infinity, duration: 1.5, ease: 'easeOut' }}
-          className="absolute w-44 h-44 rounded-full border border-cyan-400/60 pointer-events-none"
+          className="absolute w-20 h-20 sm:w-36 sm:h-36 md:w-44 md:h-44 rounded-full border border-cyan-400/60 pointer-events-none"
         />
       )}
 
@@ -78,7 +78,7 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = React.m
       <div
         ref={coreRef}
         style={{ willChange: 'transform' }}
-        className="relative w-44 h-44 rounded-full shadow-2xl flex items-center justify-center overflow-hidden cursor-pointer transition-transform duration-75"
+        className="relative w-20 h-20 sm:w-36 sm:h-36 md:w-44 md:h-44 rounded-full shadow-2xl flex items-center justify-center overflow-hidden cursor-pointer transition-transform duration-75"
       >
         <motion.div
           animate={
@@ -113,14 +113,14 @@ export const GlowingOrbVisualizer: React.FC<GlowingOrbVisualizerProps> = React.m
                 : { scale: [1, 1.1, 1], opacity: [0.7, 0.9, 0.7] }
             }
             transition={{ repeat: Infinity, duration: 2, ease: 'easeInOut' }}
-            className="w-16 h-16 rounded-full bg-white/40 blur-xs"
+            className="w-8 h-8 sm:w-14 sm:h-14 md:w-16 md:h-16 rounded-full bg-white/40 blur-xs"
           />
         </motion.div>
       </div>
 
       {/* Dynamic Status Indicator Tag */}
-      <div className="absolute -bottom-7">
-        <span className="text-[11px] font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 shadow-2xs">
+      <div className="absolute -bottom-5 sm:-bottom-6">
+        <span className="whitespace-nowrap text-[10px] sm:text-[11px] font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 shadow-2xs">
           {orbState === 'idle' && 'Ready • Hold Space'}
           {orbState === 'listening' && 'Listening...'}
           {orbState === 'thinking' && 'AI Thinking...'}

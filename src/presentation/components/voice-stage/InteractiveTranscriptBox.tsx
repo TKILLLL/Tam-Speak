@@ -99,7 +99,7 @@ export const InteractiveTranscriptBox: React.FC = React.memo(() => {
   };
 
   return (
-    <div className="w-full max-w-lg mt-6 relative select-none">
+    <div className="w-full max-w-lg mt-2 sm:mt-4 relative select-none">
       {/* Word Lookup Tooltip (Zero-Token Dictionary & IPA) */}
       {selectedWord && (
         <WordLookupTooltip
@@ -110,9 +110,9 @@ export const InteractiveTranscriptBox: React.FC = React.memo(() => {
       )}
 
       {/* Transcript Card Container */}
-      <div className="rounded-2xl border border-slate-200/90 bg-white/90 backdrop-blur-xs p-3.5 sm:p-5 shadow-sm transition-all hover:shadow-md">
+      <div className="rounded-2xl border border-slate-200/90 bg-white/90 backdrop-blur-xs p-2.5 sm:p-4 shadow-sm transition-all hover:shadow-md">
         {/* Controls Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5 mb-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2 mb-2">
           <div className="flex items-center gap-2">
             <span className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-teal-500" />
@@ -169,7 +169,7 @@ export const InteractiveTranscriptBox: React.FC = React.memo(() => {
         <div
           ref={textContainerRef}
           onMouseUp={handleMouseUp}
-          className="min-h-[4rem] flex items-center justify-center text-center p-2"
+          className="min-h-[2.5rem] sm:min-h-[4rem] flex items-center justify-center text-center p-1 sm:p-2"
         >
           {orbState === 'listening' ? (
             <LiveListeningTranscript />

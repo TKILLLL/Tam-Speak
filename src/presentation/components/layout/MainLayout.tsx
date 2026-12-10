@@ -177,11 +177,11 @@ export const MainLayout: React.FC = React.memo(() => {
               <button
                 type="button"
                 onClick={() => setRightPanelOpenMobile(true)}
-                className="lg:hidden absolute bottom-20 right-4 z-20 flex items-center gap-1.5 px-3.5 py-2.5 bg-teal-600 text-white rounded-full shadow-lg hover:bg-teal-700 active-press transition-all border border-teal-500"
+                className="lg:hidden absolute top-2 right-2.5 z-20 flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] bg-teal-600 text-white rounded-full shadow-lg hover:bg-teal-700 active-press transition-all border border-teal-500"
                 title="Mở Bảng điều khiển & Q&A"
               >
-                <SlidersHorizontal className="w-4 h-4" />
-                <span className="text-xs font-bold">Controls & Q&A</span>
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="font-bold">Controls & Q&A</span>
                 {dialogueTurnCount > 0 && (
                   <span className="w-4 h-4 rounded-full bg-white text-teal-700 text-[10px] font-black flex items-center justify-center">
                     {dialogueTurnCount}

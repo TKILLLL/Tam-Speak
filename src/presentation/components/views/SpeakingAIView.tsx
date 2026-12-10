@@ -10,6 +10,7 @@ import {
   Lightbulb,
   Square,
   RefreshCw,
+  Send,
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useTamSpeakStore, EphemeralTurn, OrbState } from '../../store';
@@ -103,6 +104,7 @@ export const SpeakingAIView: React.FC = React.memo(() => {
   const activeAIProvider = useTamSpeakStore((s) => s.activeAIProvider);
 
   const [isHolding, setIsHolding] = useState(false);
+  const [textInput, setTextInput] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryingMessageId, setRetryingMessageId] = useState<string | null>(null);
   const audioAnalyzer = useAudioAnalyzer();
@@ -310,69 +312,7 @@ export const SpeakingAIView: React.FC = React.memo(() => {
     }
   }, [audioAnalyzer, scheduleVadSilenceSubmit, setLiveSpeechTranscript, setOrbState]);
 
-  // Stop Voice Input & Send to AI Best Friend with Full History & Contextual Phonetic Auto-Correction
-  const stopVoiceInput = useCallback(async () => {
-    if (!isHoldingRef.current) return;
-    isHoldingRef.current = false;
-    micStartTokenRef.current += 1;
-    if (vadSilenceTimerRef.current) {
-      clearTimeout(vadSilenceTimerRef.current);
-      vadSilenceTimerRef.current = null;
-    }
-    setIsHolding(false);
-    setOrbState('thinking');
-
-    // 1. Stop Speech-to-Text
-    let spokenTranscript = container.speechSTTEngine.stop() || transcriptBufferRef.current;
-    setLiveSpeechTranscript('');
-
-    // 2. Stop Audio Analyzer & MediaRecorder
-    const wordCount = spokenTranscript.split(/\s+/).filter(Boolean).length;
-    const currentUserId = userId || 'guest-user';
-    let recResult: { recordingId: string; blob: Blob; mimeType: string; durationSeconds: number } | null = null;
-    try {
-      recResult = await container.audioRecorderEngine.stop(currentUserId, 'ephemeral-speaking-ai');
-    } catch {
-      // safe fallback
-    }
-
-    const analyzerStats = audioAnalyzer.stopAnalyzing(wordCount);
-    if (!isMountedRef.current) return;
-
-    if (!recResult?.blob || recResult.blob.size === 0 || recResult.durationSeconds < 0.5 || analyzerStats.peakLevel < 0.02) {
-      setErrorMessage('Không nghe thấy giọng nói. Hãy giữ nút và nói rõ hơn vào micro.');
-      setOrbState('idle');
-      return;
-    }
-
-    const latestAiText = useTamSpeakStore
-      .getState()
-      .ephemeralMessages.filter((m) => m.speaker === 'ai')
-      .slice(-1)[0]?.text;
-    const topicContext = latestAiText
-      ? `Speaking AI conversation with Alex. Latest prompt: ${latestAiText}`
-      : 'Casual English conversation with Alex';
-
-    spokenTranscript = await resolveTranscriptWithAudioFallback({
-      spokenTranscript,
-      recResult,
-      analyzerStats,
-      topicContext,
-      transcribeAudio: container.aiGateway.transcribeAudio
-        ? (blob, ctx) => container.aiGateway.transcribeAudio!(blob, ctx)
-        : undefined,
-    });
-    if (!isMountedRef.current) return;
-
-    const actualDurationSeconds = recResult.durationSeconds || 1;
-    const speechValidation = SpeechNoiseFilter.validateSpeech(spokenTranscript, actualDurationSeconds);
-    if (!speechValidation.isValid) {
-      console.warn('Discarded accidental voice / noise input:', speechValidation.reason, spokenTranscript);
-      setOrbState('idle');
-      return;
-    }
-    spokenTranscript = speechValidation.cleanedText;
-
+  const sendUserUtteranceToAlex = useCallback(async (spokenTranscript: string) => {
     // 4. Optimistic UI: Display user utterance immediately (0ms latency feedback)
     const optimisticTurnId = `ephem-user-${Date.now()}`;
     const optimisticUserTurn: EphemeralTurn = {
@@ -475,14 +415,125 @@ export const SpeakingAIView: React.FC = React.memo(() => {
       setErrorMessage(errorMsg);
     }
   }, [
+    activeAIProvider,
     addEphemeralMessage,
-    updateEphemeralMessage,
     removeEphemeralMessage,
+    setOrbState,
+    updateEphemeralMessage,
+  ]);
+
+  // Stop Voice Input & Send to AI Best Friend with Full History & Contextual Phonetic Auto-Correction
+  const stopVoiceInput = useCallback(async () => {
+    if (!isHoldingRef.current) return;
+    isHoldingRef.current = false;
+    micStartTokenRef.current += 1;
+    if (vadSilenceTimerRef.current) {
+      clearTimeout(vadSilenceTimerRef.current);
+      vadSilenceTimerRef.current = null;
+    }
+    setIsHolding(false);
+    setOrbState('thinking');
+
+    // 1. Stop Speech-to-Text
+    let spokenTranscript = container.speechSTTEngine.stop() || transcriptBufferRef.current;
+    setLiveSpeechTranscript('');
+
+    // 2. Stop Audio Analyzer & MediaRecorder
+    const wordCount = spokenTranscript.split(/\s+/).filter(Boolean).length;
+    const currentUserId = userId || 'guest-user';
+    let recResult: { recordingId: string; blob: Blob; mimeType: string; durationSeconds: number } | null = null;
+    try {
+      recResult = await container.audioRecorderEngine.stop(currentUserId, 'ephemeral-speaking-ai');
+    } catch {
+      // safe fallback
+    }
+
+    const analyzerStats = audioAnalyzer.stopAnalyzing(wordCount);
+    if (!isMountedRef.current) return;
+
+    if (!recResult?.blob || recResult.blob.size === 0 || recResult.durationSeconds < 0.5 || analyzerStats.peakLevel < 0.02) {
+      setErrorMessage('Không nghe thấy giọng nói. Hãy giữ nút và nói rõ hơn vào micro.');
+      setOrbState('idle');
+      return;
+    }
+
+    const latestAiText = useTamSpeakStore
+      .getState()
+      .ephemeralMessages.filter((m) => m.speaker === 'ai')
+      .slice(-1)[0]?.text;
+    const topicContext = latestAiText
+      ? `Speaking AI conversation with Alex. Latest prompt: ${latestAiText}`
+      : 'Casual English conversation with Alex';
+
+    spokenTranscript = await resolveTranscriptWithAudioFallback({
+      spokenTranscript,
+      recResult,
+      analyzerStats,
+      topicContext,
+      transcribeAudio: container.aiGateway.transcribeAudio
+        ? (blob, ctx) => container.aiGateway.transcribeAudio!(blob, ctx)
+        : undefined,
+    });
+    if (!isMountedRef.current) return;
+
+    const actualDurationSeconds = recResult.durationSeconds || 1;
+    const speechValidation = SpeechNoiseFilter.validateSpeech(spokenTranscript, actualDurationSeconds);
+    if (!speechValidation.isValid) {
+      console.warn('Discarded accidental voice / noise input:', speechValidation.reason, spokenTranscript);
+      setOrbState('idle');
+      return;
+    }
+    spokenTranscript = speechValidation.cleanedText;
+
+    await sendUserUtteranceToAlex(spokenTranscript);
+  }, [
     audioAnalyzer,
+    sendUserUtteranceToAlex,
     setLiveSpeechTranscript,
     setOrbState,
     userId,
-    activeAIProvider,
+  ]);
+
+  const handleTextSubmit = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = textInput.trim();
+    if (!trimmed || orbState === 'thinking') return;
+
+    if (isHoldingRef.current) {
+      isHoldingRef.current = false;
+      micStartTokenRef.current += 1;
+      if (vadSilenceTimerRef.current) {
+        clearTimeout(vadSilenceTimerRef.current);
+        vadSilenceTimerRef.current = null;
+      }
+      setIsHolding(false);
+      container.speechSTTEngine.stop();
+      container.speechSTTEngine.abort();
+      container.audioRecorderEngine.cancel();
+      audioAnalyzer.stopAnalyzing(0);
+      setLiveSpeechTranscript('');
+    }
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // noop
+      }
+    }
+    container.speechTTSEngine.stop();
+
+    setTextInput('');
+    setErrorMessage(null);
+    setOrbState('thinking');
+    await sendUserUtteranceToAlex(trimmed);
+  }, [
+    audioAnalyzer,
+    orbState,
+    sendUserUtteranceToAlex,
+    setLiveSpeechTranscript,
+    setOrbState,
+    textInput,
   ]);
 
   useEffect(() => {
@@ -1027,6 +1078,27 @@ export const SpeakingAIView: React.FC = React.memo(() => {
               </button>
             </div>
           </div>
+
+          {/* Text Chat Input Fallback */}
+          <form onSubmit={handleTextSubmit} className="flex items-center gap-1.5 sm:gap-2 w-full">
+            <input
+              type="text"
+              value={textInput}
+              onChange={(e) => setTextInput(e.target.value)}
+              disabled={orbState === 'thinking'}
+              placeholder="Hoặc nhập tin nhắn cho Alex khi micro gặp sự cố..."
+              aria-label="Nhập tin nhắn cho Alex"
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-teal-500/30 focus:border-teal-500 disabled:opacity-60"
+            />
+            <button
+              type="submit"
+              disabled={!textInput.trim() || orbState === 'thinking'}
+              className="shrink-0 flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-bold shadow-2xs transition-all active-press"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Gửi</span>
+            </button>
+          </form>
         </div>
       </footer>
     </div>

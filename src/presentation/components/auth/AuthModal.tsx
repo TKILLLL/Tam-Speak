@@ -255,11 +255,12 @@ export const AuthModal: React.FC = () => {
           <span>Continue with Google</span>
         </button>
 
-        <div className="relative flex items-center justify-center mb-4">
-          <div className="border-t border-slate-200 w-full" />
-          <span className="bg-white px-3 text-[11px] text-slate-400 uppercase tracking-wider">
+        <div className="flex items-center gap-3 mb-4">
+          <div className="flex-1 border-t border-slate-200" />
+          <span className="shrink-0 whitespace-nowrap text-[11px] text-slate-400 uppercase tracking-wider">
             or email
           </span>
+          <div className="flex-1 border-t border-slate-200" />
         </div>
 
         {/* Email/Password Form */}
