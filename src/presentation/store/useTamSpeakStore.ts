@@ -4,6 +4,9 @@ import { PracticeSessionDTO, CustomTopicDTO, UserProfileDTO } from '../../applic
 import { GeneratedVocabHints } from '../../infrastructure/ai/AIService';
 import { UserStorageService } from '../../infrastructure/security/UserStorageService';
 import { isSupabaseConfigured } from '../../infrastructure/database/supabase/supabaseClient';
+import { GEMINI_CHAT_MODEL_PRIORITY } from '../../infrastructure/ai/GeminiModels';
+
+const DEFAULT_GEMINI_MODEL = GEMINI_CHAT_MODEL_PRIORITY[0];
 
 let penaltyToastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -311,7 +314,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
       currentExaminerPrompt: '',
       revealedTurnIds: [],
       penaltyToastMessage: null,
-      activeAIProvider: 'gemini-3.8-flash',
+      activeAIProvider: DEFAULT_GEMINI_MODEL,
       activeAIVoice: 'Aoede (US)',
       feedbackLanguage: 'en_vn',
       practiceMode: 'mock_test',
@@ -335,7 +338,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
       customRoleplayTopics: topics,
       hasCompletedOnboarding: completed,
       activeAIVoice: settings?.activeVoice || 'Aoede (US)',
-      activeAIProvider: settings?.activeAIProvider || 'gemini-3.8-flash',
+      activeAIProvider: settings?.activeAIProvider || DEFAULT_GEMINI_MODEL,
       feedbackLanguage: settings?.feedbackLanguage || 'en_vn',
       practiceMode: (settings?.practiceMode as TamSpeakState['practiceMode']) || 'mock_test',
       targetLevel: (settings?.targetLevel as TamSpeakState['targetLevel']) || 'b2',
@@ -366,7 +369,7 @@ export const useTamSpeakStore = create<TamSpeakState>((set, get) => ({
   setAudioLevel: (audioLevel) => set({ audioLevel }),
   liveSpeechTranscript: '',
   setLiveSpeechTranscript: (liveSpeechTranscript) => set({ liveSpeechTranscript }),
-  activeAIProvider: 'gemini-3.8-flash',
+  activeAIProvider: DEFAULT_GEMINI_MODEL,
   setActiveAIProvider: (activeAIProvider) => set({ activeAIProvider }),
   activeAIVoice: 'Aoede (US)',
   setActiveAIVoice: (activeAIVoice) => set({ activeAIVoice }),

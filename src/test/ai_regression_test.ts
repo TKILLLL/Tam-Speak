@@ -189,7 +189,7 @@ async function main() {
   } finally {
     globalThis.fetch = originalFetch;
     clearPersonalApiKey();
-    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.8-flash');
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
   }
 
   // 4b. AIService model selection priority: activeAIProvider -> shared discovered models -> fallback chain
@@ -223,7 +223,7 @@ async function main() {
     globalThis.fetch = originalFetch;
     clearPersonalApiKey();
     setSharedDiscoveredModels([]);
-    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.8-flash');
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
   }
 
   // Empty Retry-After header must not parse as 0ms, and setPersonalApiKey resets rateLimitUntil
@@ -809,6 +809,198 @@ async function main() {
     assert.equal(ltCalls, 2, 'checkGrammar must retry after transient failure and then deduplicate/cache success');
   } finally {
     globalThis.fetch = originalFetch;
+  }
+
+  // 13. ResilientAIGateway.transcribeAudio() calls user-selected activeAIProvider first
+  {
+    const sttGateway = new ResilientAIGateway({ geminiKeys: ['test-key-stt'] });
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    const sttModelsCalled: string[] = [];
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      const match = url.match(/models\/([^:]+):generateContent/);
+      if (match?.[1]) sttModelsCalled.push(match[1]);
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Hello from flash lite' }] } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    try {
+      const transcript = await sttGateway.transcribeAudio(
+        new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/webm' }),
+        'IELTS Speaking Part 1',
+      );
+      assert.equal(transcript, 'Hello from flash lite');
+      assert.deepEqual(
+        sttModelsCalled,
+        ['gemini-3.5-flash-lite'],
+        'transcribeAudio must call user-selected activeAIProvider first instead of hardcoded gemini-3.8-flash',
+      );
+    } finally {
+      sttGateway.clearPersonalKeys();
+      globalThis.fetch = originalFetch;
+      useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    }
+  }
+
+  // 14. AIService.generateVocabHints() normalizes numeric band, missing ipa/example, snake_case fields & maxOutputTokens >= 1500
+  {
+    setPersonalApiKey('test-key-vocab-norm');
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    let capturedVocabMaxTokens = 0;
+    globalThis.fetch = (async (_input, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      capturedVocabMaxTokens = body?.generationConfig?.maxOutputTokens ?? 0;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      active_keywords: [
+                        { word: 'ubiquitous', band: 8.0, meaning_vi: 'pho bien khap noi' },
+                      ],
+                      collocations: [
+                        { phrase: 'digital literacy', meaning_vi: 'ky nang so' },
+                      ],
+                      idioms: [
+                        { idiom: 'cutting edge', meaning_en: 'very modern', meaning_vi: 'tien tien nhat' },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    try {
+      const normalizedHints = await aiSvc.generateVocabHints(
+        'Technology',
+        'How has technology changed education?',
+      );
+      assert.ok(
+        capturedVocabMaxTokens >= 1500,
+        `generateVocabHints must send maxOutputTokens >= 1500 (got ${capturedVocabMaxTokens})`,
+      );
+      assert.equal(normalizedHints.activeKeywords.length, 1);
+      assert.equal(normalizedHints.activeKeywords[0]?.word, 'ubiquitous');
+      assert.equal(normalizedHints.activeKeywords[0]?.band, '8.0');
+      assert.equal(normalizedHints.activeKeywords[0]?.ipa, '');
+      assert.equal(normalizedHints.activeKeywords[0]?.example, '');
+      assert.equal(normalizedHints.activeKeywords[0]?.meaningVi, 'pho bien khap noi');
+      assert.equal(normalizedHints.collocations[0]?.phrase, 'digital literacy');
+      assert.equal(normalizedHints.collocations[0]?.meaningVi, 'ky nang so');
+      assert.equal(normalizedHints.idioms[0]?.idiom, 'cutting edge');
+      assert.equal(normalizedHints.idioms[0]?.meaningEn, 'very modern');
+      assert.equal(normalizedHints.idioms[0]?.meaningVi, 'tien tien nhat');
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearPersonalApiKey();
+    }
+  }
+
+  // 15. AIService.generateContent() fails over on internal timeout (with >= 4s remaining) but never retries external abort
+  {
+    setPersonalApiKey('test-key-timeout-failover');
+    setSharedDiscoveredModels([]);
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    const timeoutModelsTried: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      const match = url.match(/models\/([^:]+):generateContent/);
+      if (match?.[1]) timeoutModelsTried.push(match[1]);
+      if (timeoutModelsTried.length === 1) {
+        return await new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+          } else {
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          }
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Recovered after timeout' }] } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    try {
+      const failoverReply = await aiSvc.generateContent({
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        timeoutMs: 60,
+        overallTimeoutMs: 5_000,
+      });
+      assert.equal(failoverReply, 'Recovered after timeout');
+      assert.deepEqual(
+        timeoutModelsTried,
+        ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+        'Internal timeout with >= 4s remaining must fail over to candidate model #2',
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearPersonalApiKey();
+      useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    }
+
+    // External signal.abort() must abort immediately without retrying
+    setPersonalApiKey('test-key-external-abort');
+    useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    const externalAbortModelsTried: string[] = [];
+    const externalController = new AbortController();
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      const match = url.match(/models\/([^:]+):generateContent/);
+      if (match?.[1]) externalAbortModelsTried.push(match[1]);
+      return await new Promise<Response>((_resolve, reject) => {
+        const onAbort = () => {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+        } else {
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+        }
+        setTimeout(() => externalController.abort(), 15);
+      });
+    }) as typeof fetch;
+    try {
+      await assert.rejects(
+        () =>
+          aiSvc.generateContent({
+            systemPrompt: 'sys',
+            messages: [{ role: 'user', content: 'hi' }],
+            timeoutMs: 5_000,
+            overallTimeoutMs: 10_000,
+            signal: externalController.signal,
+          }),
+        (err: Error) => err.name === 'AbortError',
+      );
+      assert.deepEqual(
+        externalAbortModelsTried,
+        ['gemini-3.5-flash-lite'],
+        'External signal.abort() must abort immediately without retrying another model',
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearPersonalApiKey();
+      useTamSpeakStore.getState().setActiveAIProvider('gemini-3.5-flash-lite');
+    }
   }
 
   console.log('[SUCCESS] AI regression tests passed.');

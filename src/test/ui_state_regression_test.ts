@@ -158,7 +158,7 @@ console.log('--- Running TamSpeak UI & State Regression Tests ---');
   const state = useTamSpeakStore.getState();
   assert.equal(state.hasCompletedOnboarding, true);
   assert.equal(state.activeAIVoice, 'Aoede (US)', 'Missing user voice should reset to default');
-  assert.equal(state.activeAIProvider, 'gemini-3.8-flash', 'Missing user provider should reset to default');
+  assert.equal(state.activeAIProvider, 'gemini-3.5-flash-lite', 'Missing user provider should reset to default');
   assert.equal(state.feedbackLanguage, 'en_vn');
   assert.equal(state.practiceMode, 'mock_test');
   assert.equal(state.targetLevel, 'b2');

@@ -18,8 +18,12 @@ import { useTamSpeakStore } from '../../presentation/store';
 import { getActiveGeminiApiKey } from './AIService';
 import { UserStorageService } from '../security/UserStorageService';
 import { SettingsStore } from '../security/SettingsStore';
-import { GEMINI_CHAT_MODEL_PRIORITY, setSharedDiscoveredModels } from './GeminiModels';
-import { blobToBase64, fetchGemini } from './geminiFetch';
+import {
+  GEMINI_CHAT_MODEL_PRIORITY,
+  isValidGeminiChatModel,
+  setSharedDiscoveredModels,
+} from './GeminiModels';
+import { blobToBase64, fetchGemini, isLocationUnsupportedError } from './geminiFetch';
 
 // --- Zod Schemas for LLM Output Validation ---
 
@@ -339,11 +343,29 @@ export class ResilientAIGateway implements IAIGateway {
     return [...this.discoveredModels];
   }
 
+  private getPreferredActiveModel(): string | null {
+    try {
+      const val = useTamSpeakStore.getState().activeAIProvider;
+      return isValidGeminiChatModel(val) ? val.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
   private getProviderChain(): string[] {
-    if (this.discoveredModels.length === 0) return [...DEFAULT_GEMINI_PROVIDER_CHAIN];
+    const preferred = this.getPreferredActiveModel();
+    if (this.discoveredModels.length === 0) {
+      return [...new Set([...(preferred ? [preferred] : []), ...DEFAULT_GEMINI_PROVIDER_CHAIN])];
+    }
     const available = new Set(this.discoveredModels);
-    const preferred = DEFAULT_GEMINI_PROVIDER_CHAIN.filter((id) => available.has(id));
-    return [...new Set([...preferred, ...this.discoveredModels])];
+    const priorityModels = DEFAULT_GEMINI_PROVIDER_CHAIN.filter((id) => available.has(id));
+    return [
+      ...new Set([
+        ...(preferred && available.has(preferred) ? [preferred] : []),
+        ...priorityModels,
+        ...this.discoveredModels,
+      ]),
+    ];
   }
 
   public getAvailableModelIds(): string[] {
@@ -351,10 +373,15 @@ export class ResilientAIGateway implements IAIGateway {
   }
 
   public setPreferredModel(modelId: string): void {
-    const index = this.getProviderChain().indexOf(modelId);
-    if (index >= 0 && this.strategies.has(modelId)) {
-      this.activeProviderIndex = index;
-      useTamSpeakStore.getState().setActiveAIProvider(modelId);
+    const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
+    if (!trimmed) return;
+    if (isValidGeminiChatModel(trimmed) && !this.strategies.has(trimmed)) {
+      this.registerStrategy(new GeminiProviderStrategy(trimmed, trimmed));
+    }
+    if (this.strategies.has(trimmed)) {
+      useTamSpeakStore.getState().setActiveAIProvider(trimmed);
+      const index = this.getProviderChain().indexOf(trimmed);
+      this.activeProviderIndex = index >= 0 ? index : 0;
     }
   }
 
@@ -421,19 +448,12 @@ export class ResilientAIGateway implements IAIGateway {
       const mimeType = audioBlob.type || 'audio/webm';
       const cleanMimeType = mimeType.split(';')[0]?.trim().toLowerCase() || 'audio/webm';
 
-      // STT is on the critical path. Try the specialized model first and only
-      // use discovered/general models when Google explicitly reports a transient error.
-      const defaultSttModels = ['gemini-3.8-flash', 'gemini-3.6-flash'];
-      const discoveredSet = new Set(this.discoveredModels);
-      const sttModels =
-        discoveredSet.size > 0
-          ? (() => {
-              const matchingDefaults = defaultSttModels.filter((m) => discoveredSet.has(m));
-              return matchingDefaults.length > 0
-                ? matchingDefaults
-                : this.getProviderChain().slice(0, 2);
-            })()
-          : defaultSttModels;
+      // STT is on the critical path. Prefer the user's selected chat model first
+      // and only fall back within the active provider chain on transient errors.
+      const preferred = this.getPreferredActiveModel();
+      const sttModels = [
+        ...new Set([...(preferred ? [preferred] : []), ...this.getProviderChain()]),
+      ].slice(0, 2);
       const customVocabulary = SettingsStore.getSettings(this.resolveCurrentUserId())?.customProperNouns || [];
       const safeContext = promptContext
         ? PromptSecurityGuard.isolateUserInput(promptContext)
@@ -441,7 +461,7 @@ export class ResilientAIGateway implements IAIGateway {
 
       for (const model of sttModels) {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4_500);
+        const timeoutId = setTimeout(() => controller.abort(), 10_000);
         try {
           const resp = await fetchGemini(`models/${model}:generateContent`, {
             method: 'POST',
@@ -491,8 +511,16 @@ export class ResilientAIGateway implements IAIGateway {
             if (candidateText && candidateText.trim().length > 0) {
               return candidateText.trim().replace(/^["']|["']$/g, '');
             }
-          } else if (![404, 429, 500, 502, 503, 504].includes(resp.status)) {
-            break;
+          } else {
+            const errBody = await resp.text().catch(() => '');
+            if (
+              resp.status === 401 ||
+              resp.status === 403 ||
+              isLocationUnsupportedError(resp.status, errBody) ||
+              ![404, 429, 500, 502, 503, 504].includes(resp.status)
+            ) {
+              break;
+            }
           }
         } catch (mErr) {
           const safeMsg = SensitiveDataRedactor.redactString((mErr as Error)?.message || String(mErr));
@@ -539,7 +567,11 @@ export class ResilientAIGateway implements IAIGateway {
 
       const currentIndex = (startIndex + i) % providerChain.length;
       const providerId = providerChain[currentIndex]!;
-      const strategy = this.strategies.get(providerId);
+      let strategy = this.strategies.get(providerId);
+      if (!strategy && isValidGeminiChatModel(providerId)) {
+        this.registerStrategy(new GeminiProviderStrategy(providerId, providerId));
+        strategy = this.strategies.get(providerId);
+      }
       const breaker = this.circuitBreakers.get(providerId);
 
       if (!strategy || !breaker) continue;
@@ -677,7 +709,7 @@ export class ResilientAIGateway implements IAIGateway {
     ];
 
     const { response, providerUsed } = await this.executeWithFallback(
-      ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'],
+      this.getProviderChain(),
       hardenedSystemPrompt,
       messages,
       true,

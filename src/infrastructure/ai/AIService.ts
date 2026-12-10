@@ -156,6 +156,87 @@ export interface GeneratedVocabHints {
   idioms: Array<{ idiom: string; ipa: string; meaningEn: string; meaningVi: string; example: string }>;
 }
 
+function pickNonEmptyString(...candidates: unknown[]): string {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return '';
+}
+
+function coerceString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+export function normalizeGeneratedVocabHints(value: unknown): GeneratedVocabHints {
+  if (!value || typeof value !== 'object') {
+    return { activeKeywords: [], collocations: [], idioms: [] };
+  }
+
+  const record = value as Record<string, unknown>;
+  const rawKeywords = Array.isArray(record.activeKeywords)
+    ? record.activeKeywords
+    : Array.isArray(record.active_keywords)
+    ? record.active_keywords
+    : Array.isArray(record.keywords)
+    ? record.keywords
+    : [];
+  const rawCollocations = Array.isArray(record.collocations) ? record.collocations : [];
+  const rawIdioms = Array.isArray(record.idioms) ? record.idioms : [];
+
+  const activeKeywords = rawKeywords
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const word = coerceString(item.word);
+      if (!word) return null;
+      const band =
+        typeof item.band === 'number' && Number.isFinite(item.band)
+          ? item.band.toFixed(1)
+          : typeof item.band === 'string' && item.band.trim().length > 0
+          ? item.band.trim()
+          : '7.5';
+      return {
+        word,
+        ipa: coerceString(item.ipa),
+        band,
+        meaningVi: pickNonEmptyString(item.meaningVi, item.meaning_vi, item.meaning),
+        example: coerceString(item.example),
+      };
+    })
+    .filter((item): item is GeneratedVocabHints['activeKeywords'][number] => item !== null);
+
+  const collocations = rawCollocations
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const phrase = coerceString(item.phrase);
+      if (!phrase) return null;
+      return {
+        phrase,
+        meaningVi: pickNonEmptyString(item.meaningVi, item.meaning_vi, item.meaning),
+        example: coerceString(item.example),
+      };
+    })
+    .filter((item): item is GeneratedVocabHints['collocations'][number] => item !== null);
+
+  const idioms = rawIdioms
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const idiom = coerceString(item.idiom);
+      if (!idiom) return null;
+      return {
+        idiom,
+        ipa: coerceString(item.ipa),
+        meaningEn: pickNonEmptyString(item.meaningEn, item.meaning_en),
+        meaningVi: pickNonEmptyString(item.meaningVi, item.meaning_vi),
+        example: coerceString(item.example),
+      };
+    })
+    .filter((item): item is GeneratedVocabHints['idioms'][number] => item !== null);
+
+  return { activeKeywords, collocations, idioms };
+}
+
 export interface ExaminerTurnResult {
   feedbackTransition: string;
   nextQuestion: string;
@@ -261,7 +342,7 @@ export class AIService {
   }
 
   public getCurrentModel(): string {
-    return this.getCandidateModels()[0] || 'gemini-3.8-flash';
+    return this.getCandidateModels()[0] || GEMINI_MODELS_FALLBACK_CHAIN[0];
   }
 
   /**
@@ -323,9 +404,10 @@ export class AIService {
     let automatic429Retries = 0;
     let automatic503Retries = 0;
 
-    // Try at most two models for 404. A 429, 503, or connectivity error is
+    const maxAttempts = Math.min(candidateModels.length, MAX_MODEL_ATTEMPTS);
+    // Try at most two models for 404 or internal timeout. A 429, 503, or connectivity error is
     // handled on its own so the fallback chain cannot multiply failed requests.
-    for (let i = 0; i < Math.min(candidateModels.length, MAX_MODEL_ATTEMPTS); i++) {
+    for (let i = 0; i < maxAttempts; i++) {
       if (signal?.aborted) {
         const abortErr = new Error('Yêu cầu AI đã bị hủy.');
         abortErr.name = 'AbortError';
@@ -504,6 +586,18 @@ export class AIService {
           if (signal?.aborted) {
             throw err;
           }
+          const remainingMs = overallDeadline - Date.now();
+          if (i + 1 < maxAttempts && remainingMs >= 4_000) {
+            const nextModel = candidateModels[(i + 1) % candidateModels.length] || GEMINI_MODELS_FALLBACK_CHAIN[0];
+            console.warn(
+              `[Gemini REST Failover] Model ${modelName} timed out after ${Math.ceil(perAttemptTimeout / 1000)}s. Switching to ${nextModel}.`
+            );
+            errors.push(`${modelName} (timeout)`);
+            const nextIdx = GEMINI_MODELS_FALLBACK_CHAIN.indexOf(nextModel as GeminiModelName);
+            this.activeModelIndex = nextIdx >= 0 ? nextIdx : (this.activeModelIndex + 1) % GEMINI_MODELS_FALLBACK_CHAIN.length;
+            useTamSpeakStore.getState().setActiveAIProvider(nextModel);
+            continue;
+          }
           throw new Error(`Gemini chưa phản hồi trong ${Math.ceil(perAttemptTimeout / 1000)} giây. Bạn có thể thử lại sau.`);
         }
 
@@ -674,7 +768,7 @@ Return ONLY valid JSON:
     }
   ]
 }
-Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
+Provide 4-5 activeKeywords, 4 collocations, and 3 natural idioms with concise values.`;
 
     const userPrompt = `Topic: "${topicTitle}"\nCurrent IELTS Question: "${currentQuestion}"\nGenerate the vocabulary hints JSON now.`;
 
@@ -683,28 +777,19 @@ Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
       messages: [{ role: 'user', content: userPrompt }],
       temperature: 0.5,
       jsonMode: true,
-      maxOutputTokens: 800,
-      timeoutMs: 7_000,
+      maxOutputTokens: 2048,
+      timeoutMs: 14_000,
+      overallTimeoutMs: 16_000,
       signal,
     });
 
-    const parsed = this.cleanAndParseJson<GeneratedVocabHints>(raw, {
-      activeKeywords: [], collocations: [], idioms: [],
-    });
-    const valid = (value: unknown): value is GeneratedVocabHints => {
-      if (!value || typeof value !== 'object') return false;
-      const data = value as GeneratedVocabHints;
-      return Array.isArray(data.activeKeywords) && data.activeKeywords.every((item) =>
-        item && typeof item.word === 'string' && typeof item.ipa === 'string' &&
-        typeof item.band === 'string' && typeof item.meaningVi === 'string' && typeof item.example === 'string'
-      ) && Array.isArray(data.collocations) && data.collocations.every((item) =>
-        item && typeof item.phrase === 'string' && typeof item.meaningVi === 'string' && typeof item.example === 'string'
-      ) && Array.isArray(data.idioms) && data.idioms.every((item) =>
-        item && typeof item.idiom === 'string' && typeof item.ipa === 'string' &&
-        typeof item.meaningEn === 'string' && typeof item.meaningVi === 'string' && typeof item.example === 'string'
-      );
-    };
-    if (!valid(parsed) || parsed.activeKeywords.length === 0) {
+    const parsed = this.cleanAndParseJson<unknown>(raw, null);
+    const normalized = normalizeGeneratedVocabHints(parsed);
+    if (
+      normalized.activeKeywords.length === 0 &&
+      normalized.collocations.length === 0 &&
+      normalized.idioms.length === 0
+    ) {
       throw new Error('AI trả về dữ liệu gợi ý từ vựng không hợp lệ. Hãy thử làm mới.');
     }
 
@@ -714,8 +799,8 @@ Provide exactly 5-6 activeKeywords, 5 collocations, and 3-4 natural idioms.`;
         this.vocabHintsCache.delete(oldestKey);
       }
     }
-    this.vocabHintsCache.set(cacheKey, parsed);
-    return parsed;
+    this.vocabHintsCache.set(cacheKey, normalized);
+    return normalized;
   }
 
   /**
@@ -761,7 +846,7 @@ ${hasAudio ? 'Listen to the attached audio and return JSON evaluation.' : 'Evalu
       temperature: 0.6,
       jsonMode: true,
       maxOutputTokens: 500,
-      timeoutMs: 24_000,
+      timeoutMs: 14_000,
       overallTimeoutMs: 25_000,
       signal: params.signal,
     });

@@ -77,6 +77,7 @@ export const SettingsView: React.FC = () => {
   const [geminiTestStatus, setGeminiTestStatus] = useState<{
     state: 'idle' | 'testing' | 'valid' | 'invalid';
     message?: string;
+    pingMs?: number;
   }>({ state: 'idle' });
 
   // 2. TTS Voice List & Mapping State
@@ -124,7 +125,10 @@ export const SettingsView: React.FC = () => {
     const savedBundle = UserStorageService.getUserSettings(currentUserId);
     if (savedBundle) {
       if (savedBundle.activeVoice) setActiveAIVoice(savedBundle.activeVoice);
-      if (savedBundle.activeAIProvider) setActiveAIProvider(savedBundle.activeAIProvider);
+      if (savedBundle.activeAIProvider) {
+        setActiveAIProvider(savedBundle.activeAIProvider);
+        container.aiGateway.setPreferredModel(savedBundle.activeAIProvider);
+      }
       if (savedBundle.feedbackLanguage) setFeedbackLanguage(savedBundle.feedbackLanguage);
       if (savedBundle.practiceMode) setPracticeMode(savedBundle.practiceMode as any);
       if (savedBundle.targetLevel) setTargetLevel(savedBundle.targetLevel as any);
@@ -146,6 +150,9 @@ export const SettingsView: React.FC = () => {
         .then((models) => {
           if (active && isMountedRef.current) {
             setGeminiModels(models);
+            if (savedBundle?.activeAIProvider) {
+              container.aiGateway.setPreferredModel(savedBundle.activeAIProvider);
+            }
           }
         })
         .catch(() => {
@@ -194,7 +201,13 @@ export const SettingsView: React.FC = () => {
 
     setGeminiTestStatus({ state: 'testing', message: 'Đang gửi ping kiểm tra đến Google Gemini API qua Header X-goog-api-key...' });
     try {
+      const now = () =>
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      const startedAt = now();
       const response = await pingGeminiModelsEndpoint(trimmedKey, controller.signal);
+      const pingMs = Math.max(0, Math.round(now() - startedAt));
 
       if (!isMountedRef.current || controller.signal.aborted) return;
 
@@ -206,7 +219,8 @@ export const SettingsView: React.FC = () => {
 
         setGeminiTestStatus({
           state: 'valid',
-          message: 'Valid API Key! Đã xác thực thành công và lưu vào Local Vault của bạn.',
+          message: `Valid API Key! Đã xác thực thành công (${pingMs} ms) và lưu vào Local Vault của bạn.`,
+          pingMs,
         });
         setStatusMessage('Đã tự động lưu Google Gemini API Key cá nhân vào Local Vault của bạn!');
         const discovered = await container.aiGateway
@@ -222,6 +236,7 @@ export const SettingsView: React.FC = () => {
         setGeminiTestStatus({
           state: 'invalid',
           message: formatGeminiTestErrorMessage(response.status, rawMsg),
+          pingMs,
         });
       }
     } catch (err: any) {
@@ -276,6 +291,7 @@ export const SettingsView: React.FC = () => {
       };
 
       UserStorageService.setUserSettings(settingsBundle, currentUserId);
+      container.aiGateway.setPreferredModel(activeAIProvider);
       setStatusMessage('Đã lưu toàn bộ cấu hình cài đặt vào hồ sơ riêng của bạn thành công!');
       scheduleStatusClear(3500);
     } finally {
@@ -416,7 +432,7 @@ export const SettingsView: React.FC = () => {
             {/* Test Status Feedback */}
             {geminiTestStatus.state !== 'idle' && (
               <div
-                className={`text-[11px] font-semibold p-2.5 rounded-xl flex items-center gap-1.5 ${
+                className={`text-[11px] font-semibold p-2.5 rounded-xl flex items-center justify-between gap-2 ${
                   geminiTestStatus.state === 'valid'
                     ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                     : geminiTestStatus.state === 'invalid'
@@ -424,8 +440,23 @@ export const SettingsView: React.FC = () => {
                     : 'bg-teal-50 text-teal-800 border border-teal-200'
                 }`}
               >
-                {geminiTestStatus.state === 'testing' && <Zap className="w-3.5 h-3.5 animate-spin text-amber-500" />}
-                <span>{geminiTestStatus.message}</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {geminiTestStatus.state === 'testing' && <Zap className="w-3.5 h-3.5 animate-spin text-amber-500 shrink-0" />}
+                  <span>{geminiTestStatus.message}</span>
+                </div>
+                {typeof geminiTestStatus.pingMs === 'number' && (
+                  <span
+                    className={`shrink-0 font-mono text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                      geminiTestStatus.pingMs < 800
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : geminiTestStatus.pingMs < 2000
+                        ? 'bg-amber-100 text-amber-800 border-amber-300'
+                        : 'bg-rose-100 text-rose-800 border-rose-300'
+                    }`}
+                  >
+                    Ping: {geminiTestStatus.pingMs} ms
+                  </span>
+                )}
               </div>
             )}
 

@@ -18,11 +18,16 @@ export const VocabHintsTab: React.FC = React.memo(() => {
   const requestId = useRef(0);
   const isMountedRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -64,29 +69,47 @@ export const VocabHintsTab: React.FC = React.memo(() => {
   };
 
   const handleRefreshHints = useCallback(async () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     const request = ++requestId.current;
+    const topic = activeTopicTitle.trim();
+    const prompt = (currentExaminerPrompt || lastAIMessage).trim();
+    if (!topic || !prompt) {
+      setAiVocabHints(null);
+      if (isMountedRef.current) {
+        setHintsError('Hãy chọn chủ đề và câu hỏi trước khi tạo gợi ý.');
+      }
+      return;
+    }
+    if (
+      prompt.startsWith('[Lỗi kết nối AI]') ||
+      prompt.startsWith('Không nghe thấy giọng nói')
+    ) {
+      return;
+    }
+
     setHintsError(null);
     setIsLoadingVocabHints(true);
     try {
-      const topic = activeTopicTitle.trim();
-      const prompt = (currentExaminerPrompt || lastAIMessage).trim();
-      if (!topic || !prompt) {
-        setAiVocabHints(null);
-        if (isMountedRef.current) {
-          setHintsError('Hãy chọn chủ đề và câu hỏi trước khi tạo gợi ý.');
-        }
-        return;
-      }
-      const hints = await aiService.generateVocabHints(topic, prompt);
-      if (isMountedRef.current && request === requestId.current) {
+      const hints = await aiService.generateVocabHints(topic, prompt, controller.signal);
+      if (isMountedRef.current && request === requestId.current && !controller.signal.aborted) {
         setAiVocabHints(hints);
       }
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
       if (isMountedRef.current && request === requestId.current) {
         setAiVocabHints(null);
         setHintsError((err as Error).message || 'Không thể tải gợi ý từ vựng. Vui lòng thử lại.');
       }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       if (isMountedRef.current && request === requestId.current) {
         setIsLoadingVocabHints(false);
       }
@@ -95,7 +118,13 @@ export const VocabHintsTab: React.FC = React.memo(() => {
 
   // Debounce automatic refresh by 350ms so startup TTS/examiner turn isn't contested
   useEffect(() => {
-    if (!activeTopicTitle || !(currentExaminerPrompt || lastAIMessage)) {
+    const prompt = (currentExaminerPrompt || lastAIMessage).trim();
+    if (
+      !activeTopicTitle ||
+      !prompt ||
+      prompt.startsWith('[Lỗi kết nối AI]') ||
+      prompt.startsWith('Không nghe thấy giọng nói')
+    ) {
       return;
     }
     const timer = setTimeout(() => {
@@ -104,8 +133,13 @@ export const VocabHintsTab: React.FC = React.memo(() => {
     return () => {
       clearTimeout(timer);
       requestId.current += 1;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        setIsLoadingVocabHints(false);
+      }
     };
-  }, [activeTopicTitle, currentExaminerPrompt, lastAIMessage, handleRefreshHints]);
+  }, [activeTopicTitle, currentExaminerPrompt, lastAIMessage, handleRefreshHints, setIsLoadingVocabHints]);
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-y-auto pr-1 select-none text-xs space-y-4 pb-4">
